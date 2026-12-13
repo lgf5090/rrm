@@ -1,0 +1,215 @@
+//! 基本行为，对应 coreutils `tests/rm/rm1.sh`、`rm2.sh`、`rm6.sh`、`rm11.sh` 等用例。
+
+mod common;
+
+use common::{Sandbox, run};
+
+#[test]
+fn removes_a_file() {
+    let sb = Sandbox::new("file");
+    let file = sb.file("a.txt", "x");
+    let out = run(&[file.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!file.exists());
+    assert!(out.stdout.is_empty(), "成功时不该有输出: {}", out.stdout);
+}
+
+#[test]
+fn force_ignores_missing_files() {
+    let sb = Sandbox::new("missing");
+    let missing = sb.path("nope.txt");
+    let out = run(&["-f", missing.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+}
+
+#[test]
+fn a_missing_file_is_an_error_without_force() {
+    let sb = Sandbox::new("missing-error");
+    let missing = sb.path("nope.txt");
+    let out = run(&[missing.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 1);
+    assert!(
+        out.stderr_has("cannot remove") && out.stderr_has("No such file or directory"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn a_directory_needs_recursive() {
+    let sb = Sandbox::new("dir-no-r");
+    sb.file("d/a.txt", "x");
+    let dir = sb.path("d");
+    let out = run(&[dir.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 1);
+    assert!(out.stderr_has("Is a directory"), "{}", out.stderr);
+    assert!(dir.exists());
+}
+
+#[test]
+fn recursive_removes_the_whole_tree() {
+    let sb = Sandbox::new("dir-r");
+    sb.file("d/sub/deep.txt", "x");
+    sb.file("d/a.txt", "y");
+    sb.dir("d/empty");
+    let dir = sb.path("d");
+    let out = run(&["-r", dir.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn recursive_accepts_a_bundled_rf() {
+    let sb = Sandbox::new("rf");
+    sb.file("d/a/b.txt", "x");
+    let dir = sb.path("d");
+    let out = run(&["-rf", dir.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn recursive_also_works_on_a_plain_file() {
+    let sb = Sandbox::new("r-file");
+    let file = sb.file("a.txt", "x");
+    let out = run(&["-r", file.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!file.exists());
+}
+
+#[test]
+fn dir_flag_removes_empty_directories_only() {
+    let sb = Sandbox::new("dir-flag");
+    let empty = sb.dir("empty");
+    let full = sb.file("full/a.txt", "x");
+    let full = full.parent().unwrap().to_path_buf();
+
+    let out = run(&["-d", empty.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!empty.exists());
+
+    let out = run(&["-d", full.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 1);
+    assert!(out.stderr_has("Directory not empty"), "{}", out.stderr);
+    assert!(full.exists());
+}
+
+#[test]
+fn verbose_says_what_was_removed() {
+    let sb = Sandbox::new("verbose");
+    let file = sb.file("d/a.txt", "x");
+    let dir = sb.path("d");
+    let out = run(&["-r", "-v", dir.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(
+        out.stdout_has(&format!("removed '{}'", file.display())),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout_has(&format!("removed directory '{}'", dir.display())),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn one_failing_operand_does_not_stop_the_others() {
+    let sb = Sandbox::new("partial");
+    let first = sb.file("a.txt", "a");
+    let missing = sb.path("missing.txt");
+    let last = sb.file("b.txt", "b");
+    let out = run(
+        &[
+            first.to_string_lossy().as_ref(),
+            missing.to_string_lossy().as_ref(),
+            last.to_string_lossy().as_ref(),
+        ],
+        None,
+    );
+    assert_eq!(out.status, 1);
+    assert!(!first.exists() && !last.exists());
+    assert!(out.stderr_has("missing.txt"), "{}", out.stderr);
+}
+
+#[test]
+fn force_deletes_read_only_directories_inside_a_tree() {
+    let sb = Sandbox::new("read-only-dir");
+    let inner = sb.file("d/sub/a.txt", "x");
+    let inner = inner.parent().unwrap().to_path_buf();
+    sb.read_only(&inner);
+    assert!(inner.exists());
+
+    let out = run(&["-rf", sb.path("d").to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d"));
+}
+
+#[test]
+fn force_deletes_read_only_files_without_asking() {
+    let sb = Sandbox::new("read-only-force");
+    let file = sb.file("ro.txt", "x");
+    sb.read_only(&file);
+    let out = run(&["-f", file.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_read_only_file_is_removed_silently_when_stdin_is_not_a_terminal() {
+    // GNU rm：只读询问只在“stdin 是终端”时发生；脚本里直接删。
+    let sb = Sandbox::new("read-only-pipe");
+    let file = sb.file("ro.txt", "x");
+    sb.read_only(&file);
+    let out = run(&[file.to_string_lossy().as_ref()], Some("n\n"));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(out.stderr.is_empty(), "不该提问: {}", out.stderr);
+    assert!(!file.exists());
+}
+
+#[test]
+fn read_only_files_inside_a_tree_do_not_block_a_scripted_recursive_delete() {
+    let sb = Sandbox::new("read-only-tree-pipe");
+    sb.file("d/normal.txt", "n");
+    let frozen = sb.file("d/frozen.txt", "f");
+    sb.read_only(&frozen);
+
+    let out = run(&["-r", sb.path("d").to_string_lossy().as_ref()], Some("n\n"));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d"));
+}
+
+#[test]
+fn no_operands_is_an_error_unless_forced() {
+    let out = run::<&str>(&[], None);
+    assert_eq!(out.status, 1);
+    assert!(out.stderr_has("missing operand"), "{}", out.stderr);
+
+    let out = run::<&str>(&["-f"], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+}
+
+#[test]
+fn unknown_options_are_rejected() {
+    let out = run(&["-z", "x"], None);
+    assert_eq!(out.status, 1);
+    assert!(out.stderr_has("invalid option -- 'z'"), "{}", out.stderr);
+    assert!(out.stderr_has("Try 'rrm --help'"), "{}", out.stderr);
+
+    let out = run(&["--nope"], None);
+    assert_eq!(out.status, 1);
+    assert!(out.stderr_has("unrecognized option '--nope'"), "{}", out.stderr);
+}
+
+#[test]
+fn help_and_version_go_to_stdout() {
+    let out = run(&["--help"], None);
+    assert_eq!(out.status, 0);
+    assert!(out.stdout_has("用法: rrm"), "{}", out.stdout);
+    assert!(out.stdout_has("--recursive"), "{}", out.stdout);
+
+    let out = run(&["--version"], None);
+    assert_eq!(out.status, 0);
+    assert!(out.stdout.starts_with("rrm "), "{}", out.stdout);
+}

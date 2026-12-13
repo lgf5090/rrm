@@ -1,0 +1,22 @@
+[package]
+name = "rrm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Windows 上极快的永久删除 / 移入回收站（两条删除算法移植自 Arke）"
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "rrm"
+path = "src/main.rs"
+
+# 无任何第三方依赖：只用 std + 手写的 Win32 声明，离线可编。
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

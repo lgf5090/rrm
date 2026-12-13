@@ -1,0 +1,326 @@
+//! 路径写法归一：Windows、Git Bash（MSYS2）、WSL 三种写法都映射到 Win32 路径，
+//! 并把结果按“用户给的那种写法”打印回去（`rm -v` 的输出、错误信息）。
+//!
+//! | 输入 | 映射 |
+//! |---|---|
+//! | `C:\dir\x`、`C:/dir/x` | `C:\dir\x` |
+//! | `\\server\share\x`、`\\?\C:\x` | 原样（UNC / 长路径） |
+//! | `/c/dir/x`、`/cygdrive/c/dir/x` | `C:\dir\x`（Git Bash / Cygwin） |
+//! | `/mnt/c/dir/x` | `C:\dir\x`（WSL 挂载点） |
+//! | `/home/u/x`、`/tmp/x` | `\\wsl.localhost\<发行版>\home\u\x`（WSL 发行版内路径） |
+//! | 相对路径 | 原样，由 Win32 按当前目录解析 |
+//!
+//! 绝对 POSIX 路径只有在 WSL 里存在时才会被当成 WSL 路径；否则报错并提示写法，
+//! 不做“猜一个盘符”的危险推断。
+
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flavor {
+    /// `C:\dir\x`
+    Windows,
+    /// `/c/dir/x`（Git Bash / Cygwin）
+    Msys,
+    /// `/mnt/c/dir/x`（WSL 挂载点）
+    WslMount,
+    /// `\\wsl.localhost\Ubuntu\home\u\x`
+    WslDistro,
+    /// `\\server\share\x`
+    Unc,
+}
+
+/// 一个操作数映射后的样子。
+pub struct Mapped {
+    /// 交给 Win32 的路径（可能是相对路径）。
+    pub path: PathBuf,
+    pub flavor: Flavor,
+    /// 用户原样写的操作数，报错与 `-v` 都以它为前缀。
+    pub original: String,
+}
+
+impl Mapped {
+    /// `path` 属于这个操作数时，按用户给的写法打印。
+    pub fn show(&self, path: &Path) -> String {
+        match path.strip_prefix(self.base()) {
+            // 操作数本身：原样回显（`rm -v a.txt` 打的是 `a.txt`，不是绝对路径）。
+            Ok(rest) if rest.as_os_str().is_empty() => self.original.clone(),
+            Ok(rest) => {
+                let mut out = self.original.trim_end_matches(['/', '\\']).to_owned();
+                let sep = match self.flavor {
+                    Flavor::Windows | Flavor::Unc => '\\',
+                    _ => '/',
+                };
+                for part in rest.components() {
+                    if let Component::Normal(name) = part {
+                        out.push(sep);
+                        out.push_str(&name.to_string_lossy());
+                    }
+                }
+                out
+            }
+            _ => self.render(path),
+        }
+    }
+
+    /// 绝对路径按操作数的写法打印。
+    pub fn render(&self, path: &Path) -> String {
+        let text = path.to_string_lossy().into_owned();
+        match self.flavor {
+            Flavor::Windows | Flavor::Unc => text,
+            Flavor::Msys => to_msys(&text),
+            Flavor::WslMount => {
+                let msys = to_msys(&text);
+                match msys.strip_prefix('/') {
+                    Some(rest) => format!("/mnt/{rest}"),
+                    None => text,
+                }
+            }
+            Flavor::WslDistro => text,
+        }
+    }
+
+    /// 操作数解析后的绝对形式（用于判断子项归属）。
+    fn base(&self) -> PathBuf {
+        std::path::absolute(&self.path).unwrap_or_else(|_| self.path.clone())
+    }
+}
+
+fn to_msys(text: &str) -> String {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = text[2..].replace('\\', "/");
+        if rest.is_empty() || rest == "/" {
+            return format!("/{drive}");
+        }
+        return format!("/{drive}{rest}");
+    }
+    text.replace('\\', "/")
+}
+
+/// 把命令行上的一个操作数映射成 Win32 路径。
+pub fn map(operand: &str) -> Result<Mapped, String> {
+    let text = operand;
+    let fail = |why: &str| Err(format!("{text}: {why}"));
+    if text.is_empty() {
+        return fail("空路径");
+    }
+    // UNC、长路径、设备路径：原样交给 Win32。
+    if text.starts_with(r"\\") {
+        let wsl = text.to_ascii_lowercase();
+        let flavor = if wsl.starts_with(r"\\wsl.localhost\") || wsl.starts_with(r"\\wsl$\") {
+            Flavor::WslDistro
+        } else {
+            Flavor::Unc
+        };
+        return Ok(Mapped {
+            path: PathBuf::from(text),
+            flavor,
+            original: text.to_owned(),
+        });
+    }
+    // 盘符绝对路径：C:\ 或 C:/
+    if is_drive(text) {
+        return Ok(Mapped {
+            path: PathBuf::from(text.replace('/', "\\")),
+            flavor: Flavor::Windows,
+            original: text.to_owned(),
+        });
+    }
+    // Cygwin 的 /cygdrive/c/...
+    if let Some(rest) = strip_prefix_ignore_case(text, "/cygdrive/")
+        && let Some(mapped) = from_slash_drive(rest)
+    {
+        return Ok(Mapped {
+            path: mapped,
+            flavor: Flavor::Msys,
+            original: text.to_owned(),
+        });
+    }
+    // WSL 挂载点 /mnt/c/...
+    if let Some(rest) = text.strip_prefix("/mnt/")
+        && let Some(mapped) = from_slash_drive(rest)
+    {
+        return Ok(Mapped {
+            path: mapped,
+            flavor: Flavor::WslMount,
+            original: text.to_owned(),
+        });
+    }
+    // Git Bash 盘符 /c/...
+    if let Some(rest) = text.strip_prefix('/')
+        && let Some(mapped) = from_slash_drive(rest)
+    {
+        return Ok(Mapped {
+            path: mapped,
+            flavor: Flavor::Msys,
+            original: text.to_owned(),
+        });
+    }
+    // 其余绝对 POSIX 路径：只有 WSL 里真的存在才认。
+    if text.starts_with('/') {
+        // 光一个 `/`（或 `//`）不对应任何 Windows 路径：Git Bash 的根是 `/c/..`，
+        // WSL 得写成 `/mnt/c/..` 或 `\\wsl.localhost\..`。不能把它当成 WSL 的根目录。
+        let relative = text.trim_start_matches('/');
+        if relative.is_empty() {
+            return fail(
+                "无法映射到 Windows 路径（'/' 不是 Windows 路径；Git Bash 请写成 /c/...，WSL 请写成 /mnt/c/...）",
+            );
+        }
+        for base in wsl_bases() {
+            let candidate = PathBuf::from(format!(
+                "{base}{}",
+                relative.replace('/', "\\")
+            ));
+            if candidate.exists() {
+                return Ok(Mapped {
+                    path: candidate,
+                    flavor: Flavor::WslDistro,
+                    original: text.to_owned(),
+                });
+            }
+        }
+        return fail(
+            "无法映射到 Windows 路径（Git Bash 请写成 /c/...，WSL 请写成 /mnt/c/... 或 \\\\wsl.localhost\\<发行版>\\...）",
+        );
+    }
+    Ok(Mapped {
+        path: PathBuf::from(text),
+        flavor: Flavor::Windows,
+        original: text.to_owned(),
+    })
+}
+
+fn is_drive(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// `/c/foo` 或 `c/foo` 这样的“斜杠盘符”段 → `C:\foo`。
+fn from_slash_drive(rest: &str) -> Option<PathBuf> {
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[1] != b'/' {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_uppercase();
+    let tail = rest.get(1..).unwrap_or("").replace('/', "\\");
+    if tail.is_empty() {
+        return Some(PathBuf::from(format!("{drive}:\\")));
+    }
+    Some(PathBuf::from(format!("{drive}:{tail}")))
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+/// 可以尝试的 WSL 路径前缀，按优先级：`RRM_WSL_DISTRO`、默认发行版、
+/// 以及两种 UNC 名字空间。
+fn wsl_bases() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(name) = std::env::var("RRM_WSL_DISTRO")
+        && !name.trim().is_empty()
+    {
+        names.push(name.trim().to_owned());
+    }
+    if let Some(name) = crate::win::default_wsl_distro()
+        && !names.iter().any(|known| known.eq_ignore_ascii_case(&name))
+    {
+        names.push(name);
+    }
+    let mut bases = Vec::new();
+    for name in names {
+        bases.push(format!(r"\\wsl.localhost\{name}\"));
+        bases.push(format!(r"\\wsl$\{name}\"));
+    }
+    bases
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_paths_stay_windows() {
+        let mapped = map(r"C:\dir\x").unwrap();
+        assert_eq!(mapped.path, PathBuf::from(r"C:\dir\x"));
+        assert_eq!(mapped.flavor, Flavor::Windows);
+        let slash = map("C:/dir/x").unwrap();
+        assert_eq!(slash.path, PathBuf::from(r"C:\dir\x"));
+    }
+
+    #[test]
+    fn git_bash_paths_map_to_drives() {
+        for text in ["/c/dir/x", "/C/dir/x", "/cygdrive/c/dir/x"] {
+            let mapped = map(text).unwrap();
+            assert_eq!(mapped.path, PathBuf::from(r"C:\dir\x"), "{text}");
+            assert_eq!(mapped.flavor, Flavor::Msys, "{text}");
+        }
+        assert_eq!(map("/c").unwrap().path, PathBuf::from(r"C:\"));
+        assert_eq!(map("/c/").unwrap().path, PathBuf::from(r"C:\"));
+    }
+
+    #[test]
+    fn wsl_mount_paths_map_to_drives() {
+        let mapped = map("/mnt/d/dir/x").unwrap();
+        assert_eq!(mapped.path, PathBuf::from(r"D:\dir\x"));
+        assert_eq!(mapped.flavor, Flavor::WslMount);
+        assert_eq!(mapped.render(Path::new(r"D:\dir\x")), "/mnt/d/dir/x");
+    }
+
+    #[test]
+    fn unc_and_verbatim_are_kept() {
+        let unc = map(r"\\server\share\x").unwrap();
+        assert_eq!(unc.path, PathBuf::from(r"\\server\share\x"));
+        assert_eq!(unc.flavor, Flavor::Unc);
+        let long = map(r"\\?\C:\deep\x").unwrap();
+        assert_eq!(long.path, PathBuf::from(r"\\?\C:\deep\x"));
+        let wsl = map(r"\\wsl.localhost\Ubuntu\home\u\x").unwrap();
+        assert_eq!(wsl.flavor, Flavor::WslDistro);
+    }
+
+    #[test]
+    fn relative_paths_are_left_alone() {
+        assert_eq!(map("dir/x").unwrap().path, PathBuf::from("dir/x"));
+        assert_eq!(map("./dir").unwrap().path, PathBuf::from("./dir"));
+    }
+
+    #[test]
+    fn children_are_shown_in_the_operands_style() {
+        let mapped = map("/c/dir").unwrap();
+        assert_eq!(
+            mapped.show(Path::new(r"C:\dir\sub\f.txt")),
+            "/c/dir/sub/f.txt"
+        );
+        // 操作数本身按原样回显。
+        assert_eq!(mapped.show(Path::new(r"C:\dir")), "/c/dir");
+        let windows = map(r"C:\dir").unwrap();
+        assert_eq!(
+            windows.show(Path::new(r"C:\dir\sub\f.txt")),
+            r"C:\dir\sub\f.txt"
+        );
+        assert_eq!(windows.show(Path::new(r"C:\dir")), r"C:\dir");
+    }
+
+    #[test]
+    fn a_bare_slash_is_not_a_windows_path() {
+        for text in ["/", "//", "///"] {
+            assert!(map(text).is_err(), "{text} 不该被映射");
+        }
+    }
+
+    #[test]
+    fn a_relative_operand_is_printed_as_typed() {
+        let mapped = map("a.txt").unwrap();
+        let absolute = std::path::absolute("a.txt").unwrap();
+        assert_eq!(mapped.show(&absolute), "a.txt");
+    }
+}

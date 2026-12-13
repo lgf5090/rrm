@@ -1,0 +1,778 @@
+//! 删除引擎：并行遍历（默认）与顺序遍历（`-i` / `-v` / 未加 `-f` 时的只读询问）。
+//!
+//! 并行这条路上的要点：
+//! - 目录列表一次带回属性与大小（`FindFirstFileExW`），不对每个条目 stat；
+//! - 条目只存名字，完整路径到要删它时才拼，大文件夹里少几万次分配；
+//! - 大文件夹的文件按 16 个一份分给线程，子文件夹也并行；
+//! - 每个文件夹只是“计数”，最后一个删完的人往上删父目录：不递归，多深都不爆栈；
+//! - 线程数自适应，看的是**吞吐**和**每次删除的 CPU 成本**，而且“上得快、下得慢”：
+//!   只要比见过的最好吞吐再快一点，就再加一档；连续两窗都没变快，才退回最好的档位。
+//!   （只给一窗就下结论的话，单目录里一次噪声就会把线程数永久压回 1。）
+//!   CPU 成本涨过 2 倍时不再加——那是纯排队，加了也白加。
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::win::{self, Child, Kind};
+
+/// 少于这个数目的文件就在当前线程直接删：开线程比删还贵。
+const PARALLEL_MIN: usize = 64;
+/// 一个大文件夹里的文件，一次交给一个线程多少个。
+const CHUNK: usize = 16;
+/// 多少次删除之后重新看一次并发数。
+const WINDOW: u32 = 128;
+/// 每次删除的 CPU 成本最多涨这么多；再涨就是纯排队，加了也白加。
+/// 这是个“安全阀”，不参与精细判断：实测 4 线程约 1.33×、8 线程约 1.87×，
+/// 2.0 放得过 4、拦得住真正病态的并发（单窗口有噪声，所以留足余量）。
+const MAX_CPU_GROWTH: f64 = 2.0;
+/// 连续这么多个窗口都没有变快，才退回吞吐最好的并发数。
+/// 只给一个窗口的话，一次噪声就会把线程数永久压回 1。
+const MISSES_BEFORE_SETTLE: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ItemKind {
+    File,
+    Link,
+    Dir,
+}
+
+impl ItemKind {
+    pub fn of(attrs: u32) -> Self {
+        if attrs & win::ATTR_REPARSE != 0 {
+            Self::Link
+        } else if attrs & win::ATTR_DIRECTORY != 0 {
+            Self::Dir
+        } else {
+            Self::File
+        }
+    }
+}
+
+/// 一次删除的参数。
+#[derive(Clone, Copy)]
+pub struct Plan {
+    /// 线程上限；实际并发由 [`pace_of`] 在这个上限内自适应。
+    pub threads: usize,
+    /// 不跨文件系统：递归时跳过链接与挂载点。
+    pub one_file_system: bool,
+    /// 不打印进度行。
+    pub quiet: bool,
+}
+
+#[derive(Default)]
+pub struct Report {
+    pub removed: u64,
+    pub bytes: u64,
+    pub failed: Vec<(PathBuf, io::Error)>,
+    pub cancelled: bool,
+}
+
+/// 顺序遍历时的回调：询问、`-v` 输出、错误上报。路径都是绝对路径。
+pub trait Sink {
+    /// 要不要进入这个子目录（`-i` 时询问）。
+    fn descend(&mut self, _path: &Path) -> bool {
+        true
+    }
+    /// 要不要删掉这一项（`-i`，或未加 `-f` 时对只读项的询问）。
+    fn allow(&mut self, kind: ItemKind, path: &Path, attrs: u32) -> bool;
+    /// 已经删掉（`-v` 输出）。
+    fn removed(&mut self, kind: ItemKind, path: &Path);
+    /// 删不掉。
+    fn failed(&mut self, path: &Path, error: &io::Error);
+}
+
+fn cancelled() -> bool {
+    win::cancel_flag().load(Ordering::Relaxed)
+}
+
+/// 删一个文件（只读被拒时清掉只读属性再试一次）。
+pub fn delete_file(path: &Path) -> io::Result<()> {
+    remove_writable(path, unlink_file)
+}
+
+/// 删一个目录（只读被拒时同样处理）。
+pub fn delete_dir(path: &Path) -> io::Result<()> {
+    remove_writable(path, unlink_dir)
+}
+
+/// 显式接收 `&Path`，才能作为函数指针传下去。
+fn unlink_file(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
+fn unlink_dir(path: &Path) -> io::Result<()> {
+    fs::remove_dir(path)
+}
+
+fn remove_writable(path: &Path, remove: fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    match remove(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let metadata = fs::symlink_metadata(path)?;
+            let mut permissions = metadata.permissions();
+            if !permissions.readonly() {
+                return Err(e);
+            }
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions)?;
+            remove(path)
+        }
+        other => other,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 进度
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Progress {
+    removed: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl Progress {
+    fn note_removal(&self, child: Option<&Child>) {
+        self.removed.fetch_add(1, Ordering::Relaxed);
+        if let Some(child) = child
+            && child.kind == Kind::File
+            && child.attrs & win::ATTR_REPARSE == 0
+        {
+            self.bytes.fetch_add(child.size, Ordering::Relaxed);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 并行删除
+// ---------------------------------------------------------------------------
+
+/// 一个正在被清空的文件夹。
+struct Node {
+    path: PathBuf,
+    /// 在 `Queue::nodes` 里的父文件夹下标；遍历起点是 None。
+    parent: Option<usize>,
+    /// 还没处理完的子文件夹与文件分片数。
+    left: usize,
+    /// 里面已经有报告过的失败：文件夹本身不必再报一次。
+    failed: bool,
+}
+
+enum Task {
+    Folder(usize),
+    /// 所属文件夹下标、它的路径、它的一份文件。
+    Files(usize, PathBuf, Vec<Child>),
+}
+
+#[derive(Default)]
+struct Queue {
+    nodes: Vec<Node>,
+    folders: Vec<usize>,
+    files: Vec<(usize, PathBuf, Vec<Child>)>,
+    active: usize,
+    allowed: usize,
+    failed: Vec<(PathBuf, io::Error)>,
+    cancelled: bool,
+}
+
+/// 一次操作里跨文件夹保留的并发结论。
+#[derive(Default)]
+struct Pace(Mutex<Timing>);
+
+#[derive(Default)]
+struct Timing {
+    /// 单线程时每次删除的 CPU 时间，作为“贵不贵”的基准。
+    base_cpu: Option<f64>,
+    /// 见过的最好吞吐（条/秒）与得到它的并发数。
+    best_rate: Option<f64>,
+    best_allowed: usize,
+    /// 连续没变快的窗口数。
+    misses: u8,
+    count: u32,
+    window_start: Option<Instant>,
+    cpu_last: Duration,
+    /// 已经出现过“加了线程也没用”：之后只加减 1，不再翻倍。
+    settled: bool,
+}
+
+struct Walk<'a> {
+    queue: Mutex<Queue>,
+    changed: Condvar,
+    progress: &'a Progress,
+    across: bool,
+    one_file_system: bool,
+    pace: &'a Pace,
+    most: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Who {
+    /// 还没到值得并行的量之前，由调用线程自己干。
+    Alone,
+    Caller,
+    Helper,
+}
+
+/// 并行删除一棵树。`path` 必须是真实目录（调用方已确认）。
+pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
+    // 整棵树都用 `\\?\` 路径：长路径、行尾点/空格这类名字才删得掉。
+    let top = win::verbatim(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = top.as_path();
+    let mut report = Report::default();
+    let progress = Arc::new(Progress::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let monitor = (!plan.quiet && std::io::IsTerminal::is_terminal(&std::io::stderr())).then(|| {
+        let progress = Arc::clone(&progress);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let mut last = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                let done = progress.removed.load(Ordering::Relaxed);
+                let rate = done.saturating_sub(last) * 5;
+                last = done;
+                let _ = write!(std::io::stderr(), "\r删除中 {done} 项  {rate}/s      ");
+                let _ = std::io::stderr().flush();
+            }
+        })
+    });
+
+    let pace = Pace::default();
+    let across = win::is_solid(path);
+    let walk = Walk {
+        queue: Mutex::new(Queue {
+            nodes: vec![Node {
+                path: path.to_path_buf(),
+                parent: None,
+                left: 0,
+                failed: false,
+            }],
+            folders: vec![0],
+            allowed: 1,
+            ..Queue::default()
+        }),
+        changed: Condvar::new(),
+        progress: &progress,
+        across,
+        one_file_system: plan.one_file_system,
+        pace: &pace,
+        most: plan.threads.clamp(1, 32),
+    };
+
+    let caller = win::Background::begin();
+    let sharing = walk.work(Who::Alone);
+    if sharing {
+        std::thread::scope(|scope| {
+            for _ in 1..walk.most {
+                scope.spawn(|| {
+                    let _helper = win::Background::begin();
+                    walk.work(Who::Helper)
+                });
+            }
+            walk.work(Who::Caller);
+        });
+    }
+    drop(caller);
+
+    stop.store(true, Ordering::Relaxed);
+    if let Some(monitor) = monitor {
+        let _ = monitor.join();
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), "\r{}\r", " ".repeat(48));
+        let _ = std::io::stderr().flush();
+    }
+
+    let mut queue = walk.queue.into_inner().unwrap();
+    queue.failed.sort_by(|a, b| a.0.cmp(&b.0));
+    report.failed = queue.failed;
+    report.cancelled = queue.cancelled;
+    report.removed = progress.removed.load(Ordering::Relaxed);
+    report.bytes = progress.bytes.load(Ordering::Relaxed);
+    report
+}
+
+impl Walk<'_> {
+    /// 一直做事，直到没有任务或被取消。`who` 是 Alone 时，返回 true 表示现在值得开线程了。
+    fn work(&self, who: Who) -> bool {
+        let mut seen = 0;
+        while let Some(task) = self.next(who) {
+            seen += match task {
+                Task::Folder(node) => self.empty(node),
+                Task::Files(node, dir, files) => {
+                    let failed = self.remove(&dir, &files);
+                    self.done(node, failed);
+                    files.len()
+                }
+            };
+            let mut queue = self.queue.lock().unwrap();
+            queue.active -= 1;
+            let work = !queue.files.is_empty() || !queue.folders.is_empty();
+            let share = !queue.files.is_empty() || (self.across && queue.folders.len() > 1);
+            // 唤醒条件：没有线程在干了，或者还有活且允许多线程。
+            // allowed == 1 且有线程在干时不必唤醒——它自己会接着拿下一个任务，
+            // 把等待中的 helper 叫醒只会让它们看一眼再睡回去。
+            let wake = queue.active == 0 || (work && queue.allowed > 1);
+            drop(queue);
+            if wake {
+                self.changed.notify_all();
+            }
+            if who == Who::Alone && seen >= PARALLEL_MIN && share {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn next(&self, who: Who) -> Option<Task> {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            if queue.cancelled {
+                return None;
+            }
+            let task = if queue.active >= queue.allowed {
+                None
+            } else if let Some((node, dir, files)) = queue.files.pop() {
+                Some(Task::Files(node, dir, files))
+            } else if self.across || who != Who::Helper {
+                queue.folders.pop().map(Task::Folder)
+            } else {
+                None
+            };
+            if task.is_some() {
+                queue.active += 1;
+                return task;
+            }
+            if queue.active == 0 && queue.folders.is_empty() {
+                return None;
+            }
+            queue = self.changed.wait(queue).unwrap();
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        let stop = cancelled();
+        if stop {
+            self.queue.lock().unwrap().cancelled = true;
+        }
+        stop
+    }
+
+    fn report(&self, path: PathBuf, error: io::Error) {
+        self.queue.lock().unwrap().failed.push((path, error));
+    }
+
+    /// 列出文件夹 `node`，删掉里面的文件（太多就分片），把子文件夹排进队列。
+    fn empty(&self, node: usize) -> usize {
+        if self.is_cancelled() {
+            return 0;
+        }
+        let path = self.queue.lock().unwrap().nodes[node].path.clone();
+        let children = match win::list(&path) {
+            Ok(children) => children,
+            Err(e) => {
+                let gone = e.kind() == io::ErrorKind::NotFound;
+                if !gone {
+                    self.report(win::plain(&path), e);
+                }
+                self.leave(node, !gone);
+                return 0;
+            }
+        };
+        let count = children.len();
+        let (folders, files): (Vec<Child>, Vec<Child>) =
+            children.into_iter().partition(|c| c.kind == Kind::Dir);
+        let mut failed = false;
+        let mut shares = Vec::new();
+        if files.len() < PARALLEL_MIN {
+            failed = self.remove(&path, &files);
+        } else {
+            // 按 16 个一份切开：直接 take，不复制剩下的尾部（旧写法是 O(n²)）。
+            let mut iter = files.into_iter();
+            loop {
+                let chunk: Vec<Child> = iter.by_ref().take(CHUNK).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                shares.push((node, path.clone(), chunk));
+            }
+            // 从末尾取，所以先取到的是最前面的那一份。
+            shares.reverse();
+        }
+        let mut queue = self.queue.lock().unwrap();
+        // 先记上“还有一次待完成”，免得别人在 done 之前就把这个文件夹删了。
+        queue.nodes[node].left = folders.len() + shares.len() + 1;
+        for child in folders.into_iter().rev() {
+            let at = queue.nodes.len();
+            queue.nodes.push(Node {
+                path: path.join(&child.name),
+                parent: Some(node),
+                left: 0,
+                failed: false,
+            });
+            queue.folders.push(at);
+        }
+        queue.files.append(&mut shares);
+        drop(queue);
+        self.changed.notify_all();
+        self.done(node, failed);
+        count
+    }
+
+    fn remove(&self, dir: &Path, files: &[Child]) -> bool {
+        // 父目录只打开一次：里面的文件都按“句柄 + 名字”删，省掉每条路径的重新解析。
+        let handle = win::open_dir(dir);
+        let mut failed = false;
+        for child in files {
+            if self.is_cancelled() {
+                break;
+            }
+            let result = match child.kind {
+                Kind::DirLink => {
+                    if self.one_file_system {
+                        continue;
+                    }
+                    fs::remove_dir(dir.join(&child.name))
+                }
+                Kind::Dir => continue,
+                Kind::File => match &handle {
+                    // 删失败就按完整路径再来一次：只读文件（PermissionDenied）要清属性，
+                    // 少数文件系统不支持相对打开时也能照旧删掉。成功路径上不会走到这里。
+                    Some(handle) => handle
+                        .remove_file(&child.name)
+                        .or_else(|_| remove_writable(&dir.join(&child.name), unlink_file)),
+                    None => remove_writable(&dir.join(&child.name), unlink_file),
+                },
+            };
+            match result {
+                Ok(()) => {
+                    self.progress.note_removal(Some(child));
+                    self.paced();
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    // 路径只在真要报错时才拼：成功路径上一个 PathBuf 都不用分配。
+                    self.report(win::plain(&dir.join(&child.name)), e);
+                    failed = true;
+                }
+            }
+        }
+        failed
+    }
+
+    /// 文件夹 `node` 里又少了一个待处理项；最后一个处理完的人删掉它，再往上交给父文件夹。
+    fn done(&self, mut node: usize, mut failed: bool) {
+        loop {
+            let mut queue = self.queue.lock().unwrap();
+            if queue.cancelled {
+                return;
+            }
+            {
+                let at = &mut queue.nodes[node];
+                at.left -= 1;
+                at.failed |= failed;
+                if at.left > 0 {
+                    return;
+                }
+                failed = at.failed;
+            }
+            let path = std::mem::take(&mut queue.nodes[node].path);
+            let parent = queue.nodes[node].parent;
+            drop(queue);
+            match delete_dir(&path) {
+                Ok(()) => {
+                    self.progress.note_removal(None);
+                    self.paced();
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    // 里面已经有报告过的失败，文件夹本身不再报一次。
+                    if !failed {
+                        self.report(win::plain(&path), e);
+                        failed = true;
+                    }
+                }
+            }
+            let Some(parent) = parent else { return };
+            node = parent;
+        }
+    }
+
+    fn leave(&self, node: usize, failed: bool) {
+        let parent = self.queue.lock().unwrap().nodes[node].parent;
+        if let Some(parent) = parent {
+            self.done(parent, failed);
+        }
+    }
+
+    /// 一次删除成功之后：到窗口了就重新定并发数。
+    fn paced(&self) {
+        let mut timing = self.pace.0.lock().unwrap();
+        let now = Instant::now();
+        let start = *timing.window_start.get_or_insert(now);
+        if timing.cpu_last.is_zero() {
+            timing.cpu_last = win::process_cpu_time();
+        }
+        timing.count += 1;
+        if timing.count < WINDOW {
+            return;
+        }
+        let window = now.saturating_duration_since(start);
+        let cpu = win::process_cpu_time();
+        let cpu_delta = cpu.saturating_sub(timing.cpu_last);
+        let count = std::mem::take(&mut timing.count);
+        timing.window_start = Some(now);
+        timing.cpu_last = cpu;
+
+        let mut queue = self.queue.lock().unwrap();
+        let allowed = pace_of(&mut timing, queue.allowed, self.most, window, count, cpu_delta);
+        drop(timing);
+        let more = allowed > queue.allowed;
+        queue.allowed = allowed;
+        drop(queue);
+        if more {
+            self.changed.notify_all();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 顺序删除
+// ---------------------------------------------------------------------------
+
+struct Frame {
+    path: PathBuf,
+    attrs: u32,
+    /// 这个目录的句柄：里面的文件按“句柄 + 名字”删。
+    handle: Option<win::Dir>,
+    children: Vec<Child>,
+}
+
+/// 顺序删除一棵树。返回是否被 Ctrl+C 中断。
+pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -> bool {
+    let top = win::verbatim(top).unwrap_or_else(|_| top.to_path_buf());
+    let top = top.as_path();
+    let attrs = match win::attributes(top) {
+        Ok(attrs) => attrs,
+        Err(e) => {
+            sink.failed(top, &e);
+            return false;
+        }
+    };
+    let children = match win::list(top) {
+        Ok(children) => children,
+        Err(e) => {
+            sink.failed(top, &e);
+            return false;
+        }
+    };
+    let mut stack: Vec<Frame> = vec![Frame {
+        path: top.to_path_buf(),
+        attrs,
+        handle: win::open_dir(top),
+        children,
+    }];
+    loop {
+        if cancelled() {
+            return true;
+        }
+        let Some(frame) = stack.last_mut() else {
+            return false;
+        };
+        let Some(child) = frame.children.pop() else {
+            // 目录空了：询问并删掉它（起点目录也一样，GNU 会问“remove directory”）。
+            let mut frame = stack.pop().unwrap();
+            // 先放手自己开着的句柄，免得挡住目录本身的删除。
+            drop(frame.handle.take());
+            if sink.allow(ItemKind::Dir, &frame.path, frame.attrs) {
+                match fs::remove_dir(&frame.path) {
+                    Ok(()) => sink.removed(ItemKind::Dir, &frame.path),
+                    Err(e) => sink.failed(&frame.path, &e),
+                }
+            }
+            continue;
+        };
+        let path = frame.path.join(&child.name);
+        match child.kind {
+            Kind::Dir => {
+                if !sink.descend(&path) {
+                    continue;
+                }
+                match win::list(&path) {
+                    Ok(children) => stack.push(Frame {
+                        handle: win::open_dir(&path),
+                        path,
+                        attrs: child.attrs,
+                        children,
+                    }),
+                    Err(e) => sink.failed(&path, &e),
+                }
+            }
+            Kind::DirLink => {
+                // --one-file-system：链接与挂载点不跨过去，也不删。
+                if one_file_system {
+                    continue;
+                }
+                if !sink.allow(ItemKind::Link, &path, child.attrs) {
+                    continue;
+                }
+                match fs::remove_dir(&path) {
+                    Ok(()) => sink.removed(ItemKind::Link, &path),
+                    Err(e) => sink.failed(&path, &e),
+                }
+            }
+            Kind::File => {
+                if !sink.allow(ItemKind::File, &path, child.attrs) {
+                    continue;
+                }
+                let quick = match &frame.handle {
+                    Some(handle) => handle.remove_file(&child.name),
+                    None => fs::remove_file(&path),
+                };
+                // 删失败就按完整路径再来一次：只读项（未加 -f 时 Sink 已经问过）清属性后再删，
+                // 少数不支持相对打开的文件系统也照旧能删。
+                let result = quick.or_else(|_| delete_file(&path));
+                match result {
+                    Ok(()) => sink.removed(ItemKind::File, &path),
+                    Err(e) => sink.failed(&path, &e),
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 并发数：吞吐 + CPU 成本
+// ---------------------------------------------------------------------------
+
+/// 一个窗口（[`WINDOW`] 次删除）之后允许多少个线程同时干。
+///
+/// 这是一个“非对称爬山”：
+/// - **上涨快**：只要这个窗口的吞吐比“见过的最好吞吐”再快一点（2→4 往往只有几个
+///   百分点，用固定百分比当门槛会把真实提升当成噪声挡掉），且每次删除的 CPU 成本
+///   没有涨过 [`MAX_CPU_GROWTH`]，就再加一个档位（先翻倍，确认变慢过之后只 +1）；
+/// - **下跌慢**：只有连续 [`MISSES_BEFORE_SETTLE`] 个窗口都没有变快，才退回
+///   “吞吐最好的那个并发数”。只给一个窗口的话，一次噪声就会永久压回 1 线程。
+///
+/// 这样单目录（所有删除都争用同一棵目录索引、又被实时杀软串行化）也能爬到 4 线程：
+/// 实测 1→2 线程吞吐 +15~25%，2→4 再 +2~8%，4→8 反而 −5%（CPU 却是 1.87×），
+/// 于是在 4 停住。
+fn pace_of(
+    timing: &mut Timing,
+    allowed: usize,
+    most: usize,
+    window: Duration,
+    count: u32,
+    cpu_delta: Duration,
+) -> usize {
+    let allowed = allowed.max(1);
+    let rate = f64::from(count.max(1)) / window.as_secs_f64().max(1e-9);
+    let per_op_cpu = cpu_delta.as_secs_f64() / f64::from(count.max(1));
+    if allowed <= 1 {
+        timing.base_cpu = Some(timing.base_cpu.map_or(per_op_cpu, |base| base.min(per_op_cpu)));
+    }
+    let cpu_ratio = match timing.base_cpu {
+        Some(base) if base > 0.0 => per_op_cpu / base,
+        _ => 1.0,
+    };
+    // 只要比“见过的最好吞吐”快一点，就认这个档位（2→4 往往只有几个百分点，
+    // 用固定百分比当门槛会把真实提升当成噪声挡掉）。
+    let improved = timing.best_rate.is_none_or(|best| rate > best);
+    let cpu_ok = cpu_ratio <= MAX_CPU_GROWTH;
+
+    if improved && cpu_ok {
+        timing.best_rate = Some(rate);
+        timing.best_allowed = allowed;
+        timing.misses = 0;
+        return grow(allowed, most, timing.settled);
+    }
+
+    timing.misses += 1;
+    if timing.misses >= MISSES_BEFORE_SETTLE {
+        timing.settled = true;
+        return timing.best_allowed.max(1);
+    }
+    // 还没到退回的时候：保持当前档位，再给一个窗口。
+    allowed
+}
+
+fn grow(allowed: usize, most: usize, settled: bool) -> usize {
+    if allowed >= most {
+        most
+    } else if settled {
+        allowed + 1
+    } else {
+        (allowed * 2).min(most)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 以 `rate` 条/秒跑一个窗口（`count` 次删除共花 `cpu` 的 CPU）。
+    fn window(timing: &mut Timing, allowed: usize, rate: f64, cpu: Duration) -> usize {
+        let count = WINDOW;
+        let wall = Duration::from_secs_f64(f64::from(count) / rate);
+        pace_of(timing, allowed, 8, wall, count, cpu)
+    }
+
+    #[test]
+    fn climbs_while_each_level_is_faster() {
+        let mut timing = Timing::default();
+        assert_eq!(window(&mut timing, 1, 1000.0, Duration::from_millis(10)), 2);
+        assert_eq!(window(&mut timing, 2, 1500.0, Duration::from_millis(9)), 4);
+        assert_eq!(window(&mut timing, 4, 1600.0, Duration::from_millis(10)), 8);
+        // 8 线程反而慢：第一个窗口只记一次 miss，保持 8
+        assert_eq!(window(&mut timing, 8, 1400.0, Duration::from_millis(12)), 8);
+        // 第二个窗口仍然没变快：退回吞吐最好的 4
+        assert_eq!(window(&mut timing, 8, 1400.0, Duration::from_millis(12)), 4);
+        assert!(timing.settled);
+    }
+
+    #[test]
+    fn a_tiny_gain_still_counts() {
+        // 2→4 线程的真实提升常常只有 2~3%，不能被当成噪声挡掉。
+        let mut timing = Timing::default();
+        assert_eq!(window(&mut timing, 1, 1000.0, Duration::from_millis(10)), 2);
+        assert_eq!(window(&mut timing, 2, 1020.0, Duration::from_millis(10)), 4);
+    }
+
+    #[test]
+    fn one_noisy_window_does_not_settle() {
+        let mut timing = Timing::default();
+        assert_eq!(window(&mut timing, 1, 1000.0, Duration::from_millis(10)), 2);
+        // 噪声：这一窗比单线程还慢，只记一次 miss，仍留在 2
+        assert_eq!(window(&mut timing, 2, 900.0, Duration::from_millis(11)), 2);
+        // 下一窗真的更快：继续加
+        assert_eq!(window(&mut timing, 2, 1200.0, Duration::from_millis(9)), 4);
+    }
+
+    #[test]
+    fn cpu_blowup_stops_growth() {
+        let mut timing = Timing::default();
+        assert_eq!(window(&mut timing, 1, 1000.0, Duration::from_millis(10)), 2);
+        // 快 50%，但每次删除的 CPU 是 2.5 倍：不认
+        assert_eq!(window(&mut timing, 2, 1500.0, Duration::from_millis(25)), 2);
+        assert_eq!(window(&mut timing, 2, 1500.0, Duration::from_millis(25)), 1);
+    }
+
+    #[test]
+    fn nothing_ever_improves_so_it_returns_to_one_thread() {
+        let mut timing = Timing::default();
+        assert_eq!(window(&mut timing, 1, 1000.0, Duration::from_millis(10)), 2);
+        assert_eq!(window(&mut timing, 2, 900.0, Duration::from_millis(11)), 2);
+        assert_eq!(window(&mut timing, 2, 900.0, Duration::from_millis(11)), 1);
+    }
+
+    #[test]
+    fn a_slow_cold_start_still_tries_two_threads() {
+        let mut timing = Timing::default();
+        assert_eq!(window(&mut timing, 1, 100.0, Duration::from_millis(10)), 2);
+        assert_eq!(window(&mut timing, 2, 210.0, Duration::from_millis(9)), 4);
+    }
+}

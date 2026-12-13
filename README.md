@@ -1,0 +1,230 @@
+# rrm
+
+`rm` 相容的 Windows 删除工具：命令行语义对齐 Git Bash 里的 GNU `rm`，删除引擎移植自
+[Arke](https://github.com/Koimsurai/Arke)（AGPL-3.0-only），另外提供“移入回收站”的快路径。
+
+单文件、无第三方依赖、离线可编译。当前版本 330 KB。
+
+## 为什么快
+
+- **永久删除**：自己遍历目录树，目录列表一次带回属性与大小（不对每个条目 `stat`），
+  大文件夹的文件按 16 个一份分给多个线程；每个文件夹只是计数，最后一个删完的人往上删父目录，
+  不递归、多深都不爆栈。线程数按“吞吐 + 每次删除的 CPU 成本”自适应：加线程只换来一点墙钟、
+  CPU 却明显变贵时（被文件系统/实时杀软串行化了）自动退回。
+- **回收站**：Windows 的回收站本质上是同一卷上的一次改名
+  （`X:\dir\f` → `X:\$Recycle.Bin\<SID>\$R<随机><扩展名>` + 一条 `$I` 记录），
+  这条路径**不打开任何文件**，代价与子树规模基本无关；而资源管理器的 `IFileOperation`
+  会逐文件过引擎并被杀软逐个扫描。
+
+## 构建与安装
+
+需要 Rust（edition 2024，1.85+）。
+
+```bash
+cargo build --release
+# 产物：target/release/rrm.exe
+```
+
+把 `rrm.exe` 放进 `PATH` 下的任意目录即可；也可以复制/改名为 `rm.exe` 当作 `rm` 用
+（见“与 GNU rm 的差异”）。
+
+## 用法
+
+```text
+rrm [选项]... 文件...
+```
+
+```bash
+rrm -rf build/                 # 永久删除目录树
+rrm -rf --recycle old/         # 移入回收站（快路径）
+rrm -i file.txt                # 逐项确认
+rrm -I -r node_modules         # 一次确认后递归删除
+rrm -d empty-dir               # 只删空目录
+rrm -v -f a.txt b.txt          # 显示删了什么
+rrm -j 1 -rf node_modules      # 最低 CPU（单线程）
+rrm -- -weird-name             # "--" 之后的都当作路径
+```
+
+### 选项
+
+| 选项 | 说明 |
+|---|---|
+| `-f, --force` | 忽略不存在的文件与参数，从不询问 |
+| `-i` | 每次删除之前都询问 |
+| `-I` | 删除超过三个文件、或递归删除之前询问一次 |
+| `--interactive[=WHEN]` | `never`、`once`（等于 `-I`）、`always`（等于 `-i`）；不带 `WHEN` 时等于 `always` |
+| `--one-file-system` | 递归时跳过与起始参数不在同一个文件系统上的目录（链接/挂载点不进入也不删） |
+| `--preserve-root` | 不删除卷根（默认） |
+| `--no-preserve-root` | 不特殊对待卷根 |
+| `-d, --dir` | 删除空目录 |
+| `-r, -R, --recursive` | 递归删除目录及其内容 |
+| `-v, --verbose` | 说明正在做什么 |
+| `-h, --help` | 显示帮助并退出 |
+| `--version` | 显示版本并退出 |
+
+rrm 扩展：
+
+| 选项 | 说明 |
+|---|---|
+| `--recycle` | 不永久删除，改为移入回收站（目录需配合 `-r`） |
+| `-j, --threads=N` | 递归删除的线程上限（1–64，默认 4；自适应会在此基础上降低） |
+| `-q, --quiet` | 不显示进度行 |
+
+短选项可以组合（`-rf`、`-rv`），选项与操作数可以任意穿插，`--` 之后一律当作路径。
+
+## 路径写法
+
+三种写法都支持，输出（`-v`、错误信息）会按你输入的那种风格回显。
+
+| 来源 | 写法 | 映射到 |
+|---|---|---|
+| Windows | `C:\dir\x`、`C:/dir/x` | 原样 |
+| Windows | `\\server\share\x`、`\\?\C:\x` | 原样（UNC / 长路径） |
+| Git Bash | `/c/dir/x`、`/cygdrive/c/dir/x` | `C:\dir\x` |
+| WSL | `/mnt/c/dir/x` | `C:\dir\x` |
+| WSL | `/home/u/x`、`/tmp/x` | `\\wsl.localhost\<默认发行版>\home\u\x` |
+| WSL | `\\wsl.localhost\Ubuntu\home\u\x` | 原样（UNC） |
+| 任意 | 相对路径 | 相对当前目录 |
+
+- `/home/...` 这类绝对 POSIX 路径只在**默认 WSL 发行版里确实存在**时才这样映射；
+  可以用环境变量 `RRM_WSL_DISTRO=Ubuntu` 指定发行版。映射不了会报错并提示写法，
+  不会去猜一个盘符。
+- 与 `rm` 一样，`~` 由 shell 展开，rrm 自己不展开。
+
+## 行为细节
+
+### 询问
+
+- `-i`：每个条目都问，递归时还会先问 `descend into directory 'x'?`。
+- `-I`：只在“参数超过 3 个”或“递归”时问一次
+  （`remove 3 arguments?` / `remove 1 argument recursively?`）；拒绝则一个都不删，退出码 0。
+- **未加 `-f` 时的只读项**：只有 stdin 是终端时才会问
+  `remove write-protected regular file 'x'?`；脚本里（stdin 不是终端）直接删，与 GNU rm 一致。
+- `-f` 与 `-i` 同时出现时，后面的生效（`-if` 不问，`-fi` 问）。
+- 读取 stdin 时 EOF 视为“不”。
+
+### 输出
+
+```text
+removed 'a.txt'                 # -v，文件/链接
+removed directory 'build'       # -v，目录
+recycled 'old'                  # -v，--recycle
+rrm: cannot remove 'x': No such file or directory
+rrm: cannot remove 'x': Is a directory
+rrm: cannot remove 'x': Directory not empty
+rrm: refusing to remove '.' or '..' directory: skipping '.'
+rrm: it is dangerous to operate recursively on 'C:\'
+```
+
+常见的 Win32 错误会翻译成 rm 的措辞（`No such file or directory`、`Permission denied`、
+`Directory not empty`、`File name too long`），其余保留系统原文（例如“文件正被占用”）。
+
+### 退出状态
+
+| 码 | 含义 |
+|---|---|
+| 0 | 全部成功（含 `-f` 忽略的不存在文件、被拒绝的询问） |
+| 1 | 有文件无法删除、参数不合法、拒绝了 `.` / `..` / 卷根 |
+| 130 | 按 Ctrl+C 中断（已删的保留，后续不再处理） |
+
+### 安全护栏
+
+- `rm -r .`、`rm -r ..`、`rm -r a/.` 一律拒绝（按**操作数原文**判断，不做规范化）。
+- `--preserve-root`（默认）：递归操作卷根（`C:\`）会被拒绝，需显式 `--no-preserve-root`。
+- 链接、junction、挂载点只删链接本身，从不跟随；`--one-file-system` 时连链接也不删。
+- 路径统一转成 `\\?\` 形式再操作：超过 260 字符的长路径、行尾点/空格、`con`、`nul`
+  这类名字都能处理。
+
+## 回收站模式（`--recycle`）
+
+```bash
+rrm --recycle -r old/      # 整棵目录树一次改名进回收站
+rrm --recycle -v f.txt
+```
+
+还原与平时一样：在资源管理器里右键“还原”，或打开回收站操作。
+
+只有在“与 Windows 行为等价”时才走快路径，否则**该路径不会被动**，并说明原因
+（绝不偷偷改成永久删除）：
+
+- 本地固定 NTFS 卷；
+- 当前用户的回收站文件夹已存在（至少删过一次东西让 Windows 建好它），
+  且确实属于本人 / SYSTEM / Administrators、不是链接；
+- 回收站里已有的 `$I` 记录都是版本 2；
+- 没有组策略禁用回收站或给它设上限；
+- 该盘没有设置“不移动到回收站”（`NukeOnDelete`）；
+- 单项不超过该盘回收站的 `MaxCapacity`；
+- 不是链接或云占位符（OneDrive 之类交给资源管理器）；
+- 改名成功（文件被占用会失败并报错，不会留下半条记录）。
+
+已知取舍：没有实现“回收站超限时删除最旧项腾空间”，批次可能让回收站略微超过上限；
+不满足条件时也不会回退到 `IFileOperation`，只报告原因。
+
+## 性能与 CPU
+
+- 删文件用“父目录句柄 + 名字”：目录只打开一次，之后每个条目只给最后一段名字
+  （`NtOpenFile` 的 `RootDirectory` + `FileDispositionInformation`），不再把完整路径
+  从盘符开始重新解析；只有这一步失败了才退回完整路径的 `DeleteFileW`
+  （只读项清掉属性再删、老文件系统不支持相对打开时也一样）。
+- 默认 4 个线程上限，按窗口（128 次删除）做非对称爬山：只要比见过的最好吞吐再快一点
+  就加一档；连续两窗都没变快，才退回最好的档位。每次删除的 CPU 成本涨过 2 倍时不再加
+  （实测 4 线程约 1.4×、8 线程约 1.9×）。
+- `-j 1` 是硬单核，CPU 最低；`-j 8` 只是把上限抬高，实际并发仍受上面规则约束。
+- 递归删除时，只有 `-f` 且没有 `-v`、没有交互询问才会走并行引擎；
+  带 `-i` / `-v` / 未加 `-f` 时按顺序逐项处理（需要逐条询问或输出），因此在脚本里
+  **`rrm -rf` 才是快路径**，`rrm -r` 会慢一些。
+- 进度行只在 stderr 是终端且没加 `-q` 时出现。
+
+参考数字（本机 i7-10875H + NVMe SSD，实时保护关闭；两组语料各自交替跑两次）：
+
+| 场景 | 墙钟 | CPU |
+|---|---|---|
+| 2 万文件/1 目录，`rrm -rf`（默认） | 11.6 ~ 13.2 s | 18 ~ 20 s |
+| 2 万文件/1 目录，`cmd rd /s /q` | 13.0 ~ 13.6 s | 12 ~ 13 s |
+| 2 万文件/1 目录，`rrm -rf -j 1` | 14.2 ~ 16.0 s | 13 ~ 15 s |
+| 1 万文件/25 目录，`rrm -rf`（默认） | 6.1 ~ 6.3 s | 8.9 ~ 10.3 s |
+| 1 万文件/25 目录，`cmd rd /s /q` | 6.1 ~ 6.6 s | 5.8 ~ 6.3 s |
+| 2 万文件/20 目录，`--recycle` | 约 1 s | 主要是 Windows 重算回收站 ACL |
+| 2 万文件/20 目录，回收站引擎（`SHFileOperation`） | 约 14 s | |
+
+读法：NTFS 的删除本身偏向卷级串行（MFT 位图、`$LogFile` 都要更新），线程能换回来的
+墙钟只有几个百分点，代价是 CPU。要绝对快就用默认；想省电、或者不想和前台程序抢 CPU，
+就用 `-j 1`（它比 `cmd rd` 慢一成左右）。
+
+## 与 GNU rm 的差异
+
+- 默认**永久删除**，与 `rm` 一致；回收站是额外开关 `--recycle`。
+- 多了 `-h`（`rm` 只有 `--help`）、`-j`、`-q`、`--recycle`。
+- `--one-file-system` 对 Windows 的含义是“不跨入链接/挂载点”，而且不删链接本身。
+- 不实现 `--help` 的 info/man 页跳转；帮助直接打印。
+- 不实现 `--verbose` 之外的进度条、不实现 `--interactive=once` 的本地化文案。
+- 询问的肯定回答接受 `y` / `yes`（不区分大小写），不读取 locale 的 yesexpr。
+
+## 测试
+
+```bash
+cargo test                 # 单元测试 + 7 个集成测试套件
+cargo test --release       # 同上（release 下 panic=abort，失败用例会留下沙盒）
+cargo clippy --all-targets -- -D warnings
+```
+
+集成测试覆盖：
+
+| 文件 | 内容 |
+|---|---|
+| `tests/rm_basic.rs` | 基本删除、`-f`、目录、`-d`、只读文件、多操作数部分失败 |
+| `tests/rm_interactive.rs` | `-i` / `-I` / `--interactive` / EOF / `-f` 与 `-i` 顺序 |
+| `tests/rm_links.rs` | junction 只删链接、悬空链接、`--one-file-system` |
+| `tests/rm_paths.rs` | Windows / Git Bash / WSL 写法、长路径、行尾点/空格、Unicode、`--` |
+| `tests/rm_guards.rs` | `.` / `..` / `a/.`、卷根、无参数、未知选项 |
+| `tests/rm_engine.rs` | 大目录、300 个子目录、200 层深路径（带超时防死锁）、被占用文件 |
+| `tests/rm_diff_gitbash.rs` | 与 `C:\Program Files\Git\usr\bin\rm.exe` 同树同命令对比退出码、剩余文件、错误类别 |
+
+找不到 Git 的 `rm` 时，差分那组自动跳过。卷根护栏的真实删除测试默认跳过，
+需要时用 `RRM_TEST_ROOT=1` 打开。
+
+## 许可
+
+删除引擎与回收站实现移植自 [Arke](https://github.com/Koimsurai/Arke)，其许可为
+**AGPL-3.0-only**；本工具作为衍生作品同样按 AGPL-3.0-only 发布。自己使用没有额外义务；
+对外分发（包括作为网络服务提供）需要一并提供源码。

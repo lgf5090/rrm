@@ -1,0 +1,971 @@
+//! Windows 层：本工具用到的 Win32 调用与最小封装。
+//!
+//! 没有任何第三方依赖：只声明需要的那十几个函数，直接链接 kernel32 / advapi32 / shell32。
+//! 目录枚举用 `FindFirstFileExW`（basic info + large fetch），一次拿到名字、属性和大小，
+//! 与 Arke 的 `RealFs::read_dir` 是同一个思路：删除时不需要再对每个条目 stat。
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::windows::io::AsRawHandle as _;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::ptr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const ATTR_READONLY: u32 = 0x1;
+pub const ATTR_DIRECTORY: u32 = 0x10;
+pub const ATTR_REPARSE: u32 = 0x400;
+
+const INVALID: isize = -1;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const TOKEN_QUERY: u32 = 0x8;
+const TOKEN_USER: u32 = 1;
+const SE_FILE_OBJECT: u32 = 1;
+const OWNER_SECURITY_INFORMATION: u32 = 0x1;
+const READ_CONTROL: u32 = 0x0002_0000;
+const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+const FILE_TRAVERSE: u32 = 0x0000_0020;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+const DELETE: u32 = 0x0001_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+/// Win32 的 `FILE_FLAG_OPEN_REPARSE_POINT` 与 NT 的 `FILE_OPEN_REPARSE_POINT` 是同一个位。
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// `NtSetInformationFile` 的信息类：`FILE_DISPOSITION_INFORMATION`。
+const FILE_DISPOSITION_INFORMATION: u32 = 13;
+const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+const VOLUME_NAME_NONE: u32 = 4;
+const OPEN_EXISTING: u32 = 3;
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+const RRF_RT_REG_DWORD: u32 = 0x10;
+const HKEY_CURRENT_USER: isize = -2147483647;
+const HKEY_LOCAL_MACHINE: isize = -2147483646;
+const SHCNE_DELETE: i32 = 0x4;
+const SHCNE_RMDIR: i32 = 0x10;
+const SHCNF_PATHW: u32 = 0x0005;
+const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
+const FIND_EX_INFO_BASIC: u32 = 0;
+const FIND_EX_SEARCH_NAME_MATCH: u32 = 0;
+const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
+const NOT_FOUND_ATTRIBUTES: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FileTime {
+    pub low: u32,
+    pub high: u32,
+}
+
+/// `WIN32_FIND_DATAW`；`FindExInfoBasic` 下不含 8.3 短名，布局与系统结构一致。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FindData {
+    attributes: u32,
+    creation: FileTime,
+    accessed: FileTime,
+    written: FileTime,
+    size_high: u32,
+    size_low: u32,
+    reserved0: u32,
+    reserved1: u32,
+    name: [u16; 260],
+    short_name: [u16; 14],
+}
+
+impl Default for FindData {
+    fn default() -> Self {
+        // SAFETY: 全零是 WIN32_FIND_DATAW 的合法初值（所有字段都是 POD）。
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// `UNICODE_STRING`：长度字段是**字节数**（不含结尾 0），不是字符数。
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+/// `OBJECT_ATTRIBUTES`：把要打开的对象挂在一个已有句柄下面（`root_directory`）。
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: isize,
+    object_name: *mut UnicodeString,
+    attributes: u32,
+    security_descriptor: *const core::ffi::c_void,
+    security_quality_of_service: *const core::ffi::c_void,
+}
+
+/// `IO_STATUS_BLOCK`：NT 调用的“第二返回值”。
+#[repr(C)]
+#[derive(Default)]
+struct IoStatusBlock {
+    status: isize,
+    information: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FindFirstFileExW(
+        name: *const u16,
+        level: u32,
+        data: *mut FindData,
+        search: u32,
+        filter: *const core::ffi::c_void,
+        flags: u32,
+    ) -> isize;
+    fn FindNextFileW(handle: isize, data: *mut FindData) -> i32;
+    fn FindClose(handle: isize) -> i32;
+    fn GetFileAttributesW(name: *const u16) -> u32;
+    fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetVolumeInformationW(
+        root: *const u16,
+        label: *mut u16,
+        label_len: u32,
+        serial: *mut u32,
+        max_component: *mut u32,
+        flags: *mut u32,
+        fs: *mut u16,
+        fs_len: u32,
+    ) -> i32;
+    fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, len: u32) -> i32;
+    fn GetSystemTimeAsFileTime(out: *mut FileTime);
+    fn GetCurrentProcess() -> isize;
+    fn GetCurrentThread() -> isize;
+    fn CloseHandle(handle: isize) -> i32;
+    fn OpenProcessToken(process: isize, access: u32, out: *mut isize) -> i32;
+    fn GetTokenInformation(
+        token: isize,
+        class: u32,
+        info: *mut core::ffi::c_void,
+        len: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn LocalFree(memory: isize) -> isize;
+    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    fn GetFinalPathNameByHandleW(handle: isize, buf: *mut u16, len: u32, flags: u32) -> u32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        sa: *const core::ffi::c_void,
+        disposition: u32,
+        flags: u32,
+        template: isize,
+    ) -> isize;
+    fn DeviceIoControl(
+        handle: isize,
+        code: u32,
+        inbuf: *const core::ffi::c_void,
+        inlen: u32,
+        outbuf: *mut core::ffi::c_void,
+        outlen: u32,
+        returned: *mut u32,
+        overlapped: *mut core::ffi::c_void,
+    ) -> i32;
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+    fn LoadLibraryW(name: *const u16) -> isize;
+    fn GetProcAddress(module: isize, name: *const u8) -> *const core::ffi::c_void;
+    fn FreeLibrary(module: isize) -> i32;
+    fn GetProcessTimes(
+        process: isize,
+        creation: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtOpenFile(
+        handle: *mut isize,
+        access: u32,
+        attributes: *mut ObjectAttributes,
+        status: *mut IoStatusBlock,
+        share: u32,
+        options: u32,
+    ) -> i32;
+    fn NtSetInformationFile(
+        handle: isize,
+        status: *mut IoStatusBlock,
+        info: *mut core::ffi::c_void,
+        len: u32,
+        class: u32,
+    ) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertSidToStringSidW(sid: *mut core::ffi::c_void, out: *mut *mut u16) -> i32;
+    fn GetSecurityInfo(
+        handle: isize,
+        object_type: u32,
+        info: u32,
+        owner: *mut *mut core::ffi::c_void,
+        group: *mut *mut core::ffi::c_void,
+        dacl: *mut *mut core::ffi::c_void,
+        sacl: *mut *mut core::ffi::c_void,
+        sd: *mut *mut core::ffi::c_void,
+    ) -> u32;
+    fn RegGetValueW(
+        hive: isize,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        kind: *mut u32,
+        data: *mut core::ffi::c_void,
+        len: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHChangeNotify(event: i32, flags: u32, item1: *const core::ffi::c_void, item2: *const core::ffi::c_void);
+}
+
+/// 一个目录条目：名字、属性与大小都来自目录列表本身（不对每个条目单独 stat）。
+/// 只保留名字，完整路径在要删它的时候才拼出来：大文件夹里能省掉几万条路径的分配与拷贝。
+pub struct Child {
+    pub name: OsString,
+    pub attrs: u32,
+    pub size: u64,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// 真实文件夹：清空后删除。
+    Dir,
+    /// 文件，或指向文件的链接。
+    File,
+    /// junction / 目录符号链接：只删链接，绝不进入。
+    DirLink,
+}
+
+/// 路径的 UTF-16 形式，带结尾 0。
+pub fn wide(path: &Path) -> Vec<u16> {
+    wide_str_os(path.as_os_str())
+}
+
+fn wide_str(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_str_os(text: &std::ffi::OsStr) -> Vec<u16> {
+    text.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// 绝对化并加上 `\\?\` 前缀（长路径、行尾点空格、con/nul 这类名字才能操作）。
+pub fn verbatim(path: &Path) -> io::Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let units: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    if units.len() >= 4 && units[..3] == [b'\\' as u16, b'\\' as u16, b'?' as u16] {
+        return Ok(abs);
+    }
+    let mut out: Vec<u16> = Vec::with_capacity(units.len() + 8);
+    if units.len() >= 2 && units[..2] == [b'\\' as u16, b'\\' as u16] {
+        out.extend(r"\\?\UNC\".encode_utf16());
+        out.extend_from_slice(&units[2..]);
+    } else {
+        out.extend(r"\\?\".encode_utf16());
+        out.extend_from_slice(&units);
+    }
+    Ok(PathBuf::from(OsString::from_wide(&out)))
+}
+
+/// 去掉 `\\?\` / `\\?\UNC\` 前缀：给用户看、写进 `$I` 记录、告诉外壳程序。
+pub fn plain(path: &Path) -> PathBuf {
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if units.len() >= 4 && units[..4] == prefix {
+        let unc = units.len() >= 8
+            && (units[4..8] == [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16]
+                || units[4..8] == [b'u' as u16, b'n' as u16, b'c' as u16, b'\\' as u16]);
+        if unc {
+            let mut out: Vec<u16> = vec![b'\\' as u16, b'\\' as u16];
+            out.extend_from_slice(&units[8..]);
+            return PathBuf::from(OsString::from_wide(&out));
+        }
+        return PathBuf::from(OsString::from_wide(&units[4..]));
+    }
+    path.to_path_buf()
+}
+
+/// `X:\`（只有盘符路径才有；共享、设备路径返回 None）。
+pub fn drive_root(path: &Path) -> Option<PathBuf> {
+    match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                Some(PathBuf::from(format!("{}:\\", char::from(letter))))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 列出 `dir`（应是 verbatim 路径）。空文件夹返回空列表。
+pub fn list(dir: &Path) -> io::Result<Vec<Child>> {
+    let pattern = dir.join("*");
+    let name = wide(&pattern);
+    let mut data = FindData::default();
+    // SAFETY: name 以 0 结尾；data 是合法的出参。
+    let handle = unsafe {
+        FindFirstFileExW(
+            name.as_ptr(),
+            FIND_EX_INFO_BASIC,
+            &mut data,
+            FIND_EX_SEARCH_NAME_MATCH,
+            ptr::null(),
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle == INVALID {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(ERROR_FILE_NOT_FOUND) => Ok(Vec::new()),
+            _ => Err(error),
+        };
+    }
+    let mut out = Vec::new();
+    loop {
+        let end = data.name.iter().position(|&c| c == 0).unwrap_or(0);
+        let units = &data.name[..end];
+        // `.` 与 `..` 不是条目。
+        if !units.is_empty() && !is_dot(units) {
+            let attrs = data.attributes;
+            let is_dir = attrs & ATTR_DIRECTORY != 0;
+            let link = attrs & ATTR_REPARSE != 0;
+            let kind = match (link, is_dir) {
+                (true, true) => Kind::DirLink,
+                (_, true) => Kind::Dir,
+                _ => Kind::File,
+            };
+            out.push(Child {
+                name: OsString::from_wide(units),
+                attrs,
+                size: (u64::from(data.size_high) << 32) | u64::from(data.size_low),
+                kind,
+            });
+        }
+        // SAFETY: handle 有效；data 是可写结构。
+        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: handle 由 FindFirstFileExW 打开，只关闭一次。
+    unsafe { FindClose(handle) };
+    Ok(out)
+}
+
+/// 名字是不是 `.` 或 `..`。
+fn is_dot(units: &[u16]) -> bool {
+    let dot = b'.' as u16;
+    match units {
+        [one] => *one == dot,
+        [a, b] => *a == dot && *b == dot,
+        _ => false,
+    }
+}
+
+/// 打开一个目录，让 [`Dir::remove_file`] 能按“父句柄 + 名字”删里面的条目。
+///
+/// `DeleteFileW` 每次都要把完整路径从盘符开始重新解析：逐段查目录、查重解析点、
+/// 做访问检查。同一个文件夹里的几万个文件共用同一个父目录，这段工作被重复了几万遍
+/// ——实测单目录删除里约占一成时间。先打开一次父目录，后面每个条目只给最后一段名字，
+/// 路径解析就只剩一段。多线程下不能改用切换工作目录的办法（那是进程级的），句柄可以。
+///
+/// 打不开（权限不足、共享冲突）时返回 None，调用方退回完整路径删除。
+pub fn open_dir(dir: &Path) -> Option<Dir> {
+    let name = wide(dir);
+    // SAFETY: name 以 0 结尾。只请求“列目录 + 穿透”，不请求删除权：
+    // 目录本身最后仍由 RemoveDirectoryW 按完整路径删。
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    (handle != INVALID).then_some(Dir(handle))
+}
+
+/// 一个打开的目录句柄，用来按名字删它里面的条目。关闭时自动 `CloseHandle`。
+pub struct Dir(isize);
+
+impl Dir {
+    /// 删掉这个目录里的一个普通文件或文件链接。
+    ///
+    /// `name` 只能是最后一段（不含 `\`）。删除在**最后一个**指向它的句柄关闭时生效，
+    /// 所以这里打开、标记、立刻关闭：语义与 `DeleteFileW` 一致。
+    /// 只读文件会得到 `PermissionDenied`（NT 的 `STATUS_CANNOT_DELETE`），
+    /// 与 `DeleteFile` 一样，需要调用方先清掉只读属性。
+    pub fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        let mut units: Vec<u16> = name.encode_wide().collect();
+        let bytes = (units.len() * 2) as u16;
+        let mut text = UnicodeString {
+            length: bytes,
+            maximum_length: bytes,
+            buffer: units.as_mut_ptr(),
+        };
+        let mut attributes = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: self.0,
+            object_name: &mut text,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: ptr::null(),
+            security_quality_of_service: ptr::null(),
+        };
+        let mut status = IoStatusBlock::default();
+        let mut handle: isize = 0;
+        // SAFETY: 名字缓冲与两个结构在调用期间存活；handle 是合法出参。
+        // FILE_OPEN_REPARSE_POINT：链接只删链接本身，不碰它指向的东西。
+        let opened = unsafe {
+            NtOpenFile(
+                &mut handle,
+                DELETE,
+                &mut attributes,
+                &mut status,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_NON_DIRECTORY_FILE | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        if opened < 0 {
+            return Err(nt_error(opened));
+        }
+        let mut delete = 1u8;
+        // SAFETY: handle 刚打开且有效；缓冲区是一个 BOOLEAN，长度 1（结构本身只有 1 字节）。
+        let marked = unsafe {
+            NtSetInformationFile(
+                handle,
+                &mut status,
+                (&mut delete as *mut u8).cast(),
+                1,
+                FILE_DISPOSITION_INFORMATION,
+            )
+        };
+        // SAFETY: handle 由本函数打开，只关闭一次。
+        unsafe { CloseHandle(handle) };
+        if marked < 0 {
+            return Err(nt_error(marked));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        // SAFETY: 句柄由 open_dir 打开，只关闭一次。
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// NTSTATUS → `io::Error`：换算成 Win32 错误码，和 `DeleteFileW` 报的是同一套。
+fn nt_error(status: i32) -> io::Error {
+    // SAFETY: 纯函数，任何 NTSTATUS 都能换算。
+    let code = unsafe { RtlNtStatusToDosError(status) };
+    io::Error::from_raw_os_error(code as i32)
+}
+
+/// 一个条目的属性；不跟随链接。
+pub fn attributes(path: &Path) -> io::Result<u32> {
+    let name = wide(path);
+    // SAFETY: name 以 0 结尾。
+    let attrs = unsafe { GetFileAttributesW(name.as_ptr()) };
+    if attrs == NOT_FOUND_ATTRIBUTES {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(attrs)
+    }
+}
+
+/// 子树里文件的总字节数与个数（只看目录列表，不打开文件；不跟随链接）。
+pub fn tree_size(dir: &Path) -> Option<(u64, u64)> {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for child in list(&current).ok()? {
+            match child.kind {
+                Kind::Dir => pending.push(current.join(&child.name)),
+                Kind::DirLink => {}
+                Kind::File => {
+                    if child.attrs & ATTR_REPARSE == 0 {
+                        bytes = bytes.saturating_add(child.size);
+                        files += 1;
+                    }
+                }
+            }
+        }
+    }
+    Some((bytes, files))
+}
+
+pub fn is_dir(attrs: u32) -> bool {
+    attrs & ATTR_DIRECTORY != 0
+}
+
+/// 重命名，绝不覆盖目标，也绝不跨卷复制。
+pub fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    let from = wide(from);
+    let to = wide(to);
+    // SAFETY: 两个字符串都以 0 结尾，且在调用期间存活；flags 0 表示不替换已存在的目标。
+    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn fixed(root: &Path) -> bool {
+    let root = wide(root);
+    // SAFETY: root 以 0 结尾。
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+}
+
+/// 本地固定卷且格式为 NTFS。
+pub fn fixed_ntfs(root: &Path) -> bool {
+    if !fixed(root) {
+        return false;
+    }
+    let root = wide(root);
+    let mut fs_name = [0u16; 32];
+    // SAFETY: root 以 0 结尾；fs_name 是可写出参，长度一同传入。
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    ok != 0 && String::from_utf16_lossy(&fs_name).trim_end_matches('\0').eq_ignore_ascii_case("NTFS")
+}
+
+/// `\\?\Volume{GUID}\`。
+fn volume_name(root: &Path) -> Option<String> {
+    let root = wide(root);
+    let mut name = [0u16; 64];
+    // SAFETY: root 以 0 结尾；name 是可写出参，长度一同传入。
+    let ok = unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) };
+    (ok != 0).then(|| String::from_utf16_lossy(&name).trim_end_matches('\0').to_owned())
+}
+
+/// 每个卷是否“无寻道代价”（SSD）。只问一次，硬件属性在进程内不变。
+static SOLID: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+/// 路径所在卷是 SSD（读不到就当作机械盘，保守处理）。
+pub fn is_solid(path: &Path) -> bool {
+    let Some(root) = drive_root(path) else { return false };
+    if !fixed(&root) {
+        return false;
+    }
+    let Some(volume) = volume_name(&root) else { return false };
+    if let Some((_, solid)) = SOLID.lock().unwrap().iter().find(|(name, _)| name == &volume) {
+        return *solid;
+    }
+    let solid = seek_penalty(&volume) == Some(false);
+    SOLID.lock().unwrap().push((volume, solid));
+    solid
+}
+
+/// 驱动报告的寻道代价；读不到（多盘卷、老驱动）返回 None。
+fn seek_penalty(volume: &str) -> Option<bool> {
+    let device = wide_str(volume.trim_end_matches('\\'));
+    // SAFETY: device 以 0 结尾；只需要查询属性，0 访问权限。
+    let handle = unsafe {
+        CreateFileW(
+            device.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            0,
+            0,
+        )
+    };
+    if handle == INVALID {
+        return None;
+    }
+    // STORAGE_PROPERTY_QUERY: PropertyId = StorageDeviceSeekPenaltyProperty(7), QueryType = 0。
+    let mut query = [0u8; 12];
+    query[..4].copy_from_slice(&7u32.to_le_bytes());
+    // STORAGE_DEVICE_SEEK_PENALTY_DESCRIPTOR: Version, Size, IncursSeekPenalty。
+    let mut out = [0u8; 12];
+    let mut returned = 0u32;
+    // SAFETY: 两个缓冲区都在调用期间存活且长度正确。
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            query.as_ptr().cast(),
+            query.len() as u32,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    // SAFETY: handle 由本函数打开，只关闭一次。
+    unsafe { CloseHandle(handle) };
+    (ok != 0 && returned >= 9).then(|| out[8] == 0)
+}
+
+/// 当前用户的 SID 文本（`S-1-5-21-...`）。
+pub fn user_sid() -> Option<String> {
+    let mut token: isize = 0;
+    // SAFETY: 伪句柄无需关闭；token 是合法出参。
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut len = 0u32;
+    // 第一次只问长度，必定失败，忽略。
+    // SAFETY: 空缓冲 + 0 长度只请求所需大小。
+    unsafe { GetTokenInformation(token, TOKEN_USER, ptr::null_mut(), 0, &mut len) };
+    let mut buffer = vec![0u8; len as usize];
+    // SAFETY: buffer 至少 len 字节，按 TOKEN_USER 对齐（8 字节的缓冲由 u8 向量承载，下面按指针读）。
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER,
+            buffer.as_mut_ptr().cast(),
+            len,
+            &mut len,
+        )
+    };
+    // SAFETY: token 由本函数打开，只关闭一次。
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return None;
+    }
+    // TOKEN_USER 的第一个字段是 SID_AND_ATTRIBUTES.User.Sid。
+    // SAFETY: 成功后 buffer 以 TOKEN_USER 开头，其指针指向 buffer 内部。
+    let sid = unsafe { *buffer.as_ptr().cast::<*mut core::ffi::c_void>() };
+    // SAFETY: sid 是 token 里的有效 SID，且 buffer 在调用期间存活。
+    unsafe { sid_text(sid) }
+}
+
+/// SID 的文本形式。
+///
+/// # Safety
+/// `sid` 必须指向一个有效的 SID。
+unsafe fn sid_text(sid: *mut core::ffi::c_void) -> Option<String> {
+    if sid.is_null() {
+        return None;
+    }
+    let mut text: *mut u16 = ptr::null_mut();
+    // SAFETY: sid 有效（函数契约）；text 是合法出参。
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return None;
+    }
+    // SAFETY: 成功时 text 指向系统分配的、以 0 结尾的字符串。
+    let out = unsafe { OsString::from_wide(std::slice::from_raw_parts(text, wide_len(text))) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: ConvertSidToStringSidW 用 LocalAlloc 分配，这里只释放一次。
+    unsafe { LocalFree(text as isize) };
+    Some(out)
+}
+
+/// 指针处 UTF-16 字符串的长度（不含结尾 0）。
+///
+/// # Safety
+/// `text` 必须指向以 0 结尾的 UTF-16 字符串。
+unsafe fn wide_len(text: *const u16) -> usize {
+    let mut len = 0;
+    // SAFETY: 调用方保证字符串以 0 结尾。
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    len
+}
+
+/// 打开 `path` 这个文件/文件夹的所有者 SID。
+fn owner_of(file: &fs::File) -> Option<String> {
+    let mut owner: *mut core::ffi::c_void = ptr::null_mut();
+    let mut descriptor: *mut core::ffi::c_void = ptr::null_mut();
+    // SAFETY: 句柄以 READ_CONTROL 打开，且在调用期间存活；两个出参有效。
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle() as isize,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    // SAFETY: owner 指向 descriptor 内部；descriptor 在读完 owner 之后才释放。
+    let text = unsafe { sid_text(owner) };
+    // SAFETY: descriptor 由 GetSecurityInfo 用 LocalAlloc 分配。
+    unsafe { LocalFree(descriptor as isize) };
+    text
+}
+
+/// 打开回收站文件夹，同时把它按住（不许改名/删除/被替换），并确认它真的是这个用户的：
+/// 不是链接、就在该位置、所有者为用户 / SYSTEM / Administrators。
+pub fn own_bin(root: &Path, sid: &str) -> Result<(PathBuf, fs::File), String> {
+    let bin = root.join("$Recycle.Bin").join(sid);
+    let hold = hold_folder(&bin)
+        .ok_or_else(|| "回收站文件夹不存在或不可用（先在资源管理器里把任意文件删到回收站，让 Windows 建好它）".to_owned())?;
+    let owner = owner_of(&hold).ok_or_else(|| "读不到回收站文件夹的所有者".to_owned())?;
+    const SYSTEM: &str = "S-1-5-18";
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    if owner != sid && owner != SYSTEM && owner != ADMINISTRATORS {
+        return Err(format!("回收站文件夹不属于当前用户（所有者 {owner}）"));
+    }
+    Ok((bin, hold))
+}
+
+fn hold_folder(path: &Path) -> Option<fs::File> {
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let attrs = file.metadata().ok()?.file_attributes();
+    let plain_dir = attrs & ATTR_DIRECTORY != 0 && attrs & ATTR_REPARSE == 0;
+    if !plain_dir {
+        return None;
+    }
+    // 问句柄自己落在卷上的哪个位置：上面任何一层是链接都会露出来。
+    let mut buffer = vec![0u16; 1024];
+    // SAFETY: 句柄在 file 借用期间有效；buffer 可写且长度一同传入。
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle() as isize,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            VOLUME_NAME_NONE,
+        )
+    } as usize;
+    if len == 0 || len >= buffer.len() {
+        return None;
+    }
+    let there = String::from_utf16_lossy(&buffer[..len]);
+    let asked = path.to_string_lossy();
+    let asked = asked.strip_prefix(r"\\?\").unwrap_or(&asked);
+    let asked = asked.get(2..)?;
+    (there.eq_ignore_ascii_case(asked)).then_some(file)
+}
+
+/// 回收站的 `MaxCapacity`（MB，缺省表示没设上限）与 `NukeOnDelete`（直接永久删除）。
+pub fn bin_settings(root: &Path) -> (Option<u32>, bool) {
+    let Some(name) = volume_name(root) else {
+        return (None, false);
+    };
+    let (Some(start), Some(end)) = (name.find('{'), name.find('}')) else {
+        return (None, false);
+    };
+    let key = format!(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}",
+        &name[start..=end]
+    );
+    let max = dword(HKEY_CURRENT_USER, &key, "MaxCapacity");
+    let nuke = dword(HKEY_CURRENT_USER, &key, "NukeOnDelete").unwrap_or(0) != 0;
+    (max, nuke)
+}
+
+fn dword(hive: isize, key: &str, value: &str) -> Option<u32> {
+    let key = wide_str(key);
+    let value = wide_str(value);
+    let mut data = 0u32;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    // SAFETY: 读一个 DWORD 到 data；两个字符串都以 0 结尾。
+    let ok = unsafe {
+        RegGetValueW(
+            hive,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut len,
+        )
+    };
+    (ok == 0).then_some(data)
+}
+
+/// 默认 WSL 发行版的名字：`HKCU\...\Lxss` 的 `DefaultDistribution` 是 GUID 子键名，
+/// 子键里的 `DistributionName` 才是 `Ubuntu` 这样的名字。读不到返回 None。
+pub fn default_wsl_distro() -> Option<String> {
+    const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+    let guid = string_value(HKEY_CURRENT_USER, LXSS, "DefaultDistribution")?;
+    string_value(
+        HKEY_CURRENT_USER,
+        &format!(r"{LXSS}\{guid}"),
+        "DistributionName",
+    )
+}
+
+fn string_value(hive: isize, key: &str, value: &str) -> Option<String> {
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    let key = wide_str(key);
+    let value = wide_str(value);
+    let mut buffer = vec![0u16; 512];
+    let mut len = (buffer.len() * 2) as u32;
+    // SAFETY: 两个字符串以 0 结尾；buffer 可写，长度按字节传入。
+    let ok = unsafe {
+        RegGetValueW(
+            hive,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if ok != 0 {
+        return None;
+    }
+    let units = (len as usize / 2).min(buffer.len());
+    let text = String::from_utf16_lossy(&buffer[..units]);
+    let text = text.trim_end_matches('\0');
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// 组策略没有禁用回收站（`NoRecycleFiles`），也没有给它设上限（`RecycleBinSize`）。
+/// 两者在用户和机器两个位置都读，任一位置设置即视为受限。
+pub fn policy_allows() -> bool {
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().all(|hive| {
+        let off = dword(hive, KEY, "NoRecycleFiles").is_some_and(|v| v != 0);
+        let capped = dword(hive, KEY, "RecycleBinSize").is_some();
+        !(off || capped)
+    })
+}
+
+/// 删除时间，FILETIME（UTC，100 ns 自 1601 起）。
+pub fn now_filetime() -> i64 {
+    let mut time = FileTime::default();
+    // SAFETY: time 是合法出参。
+    unsafe { GetSystemTimeAsFileTime(&mut time) };
+    (i64::from(time.high) << 32) | i64::from(time.low)
+}
+
+/// 告诉资源管理器 / 桌面：这个条目没了。
+pub fn notify_removed(path: &Path, is_dir: bool) {
+    let path = wide(&plain(path));
+    let event = if is_dir { SHCNE_RMDIR } else { SHCNE_DELETE };
+    // SAFETY: 路径以 0 结尾，调用期间存活。
+    unsafe { SHChangeNotify(event, SHCNF_PATHW, path.as_ptr().cast(), ptr::null()) };
+}
+
+/// 让桌面的回收站图标按“非空”重画。这个函数只在 shell32 的导出表里（导入库没有），
+/// 所以运行时取地址。
+pub fn update_bin_icon() {
+    let name = wide_str("shell32.dll");
+    // SAFETY: 名字以 0 结尾；库句柄用完即释放。
+    unsafe {
+        let module = LoadLibraryW(name.as_ptr());
+        if module == 0 {
+            return;
+        }
+        let symbol = b"SHUpdateRecycleBinIcon\0";
+        let address = GetProcAddress(module, symbol.as_ptr());
+        if !address.is_null() {
+            let function: extern "system" fn() = std::mem::transmute(address);
+            function();
+        }
+        FreeLibrary(module);
+    }
+}
+
+/// 线程进入 Windows 的后台模式（最低 I/O、低 CPU/内存优先级）：大删除不抢占前台程序。
+/// 本来就在后台模式里的线程不会被重复进入，也不会被内层 guard 提前退出。
+/// 不是 `Send`：模式属于线程自己。
+pub struct Background(bool, std::marker::PhantomData<*const ()>);
+
+impl Background {
+    pub fn begin() -> Self {
+        // SAFETY: GetCurrentThread 返回当前线程的伪句柄，无需关闭。
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: thread 是当前线程的伪句柄。
+        let began = unsafe { SetThreadPriority(thread, THREAD_MODE_BACKGROUND_BEGIN) } != 0;
+        Self(began, std::marker::PhantomData)
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: 在同一个线程上结束，guard 不会被送到别的线程。
+            let thread = unsafe { GetCurrentThread() };
+            // SAFETY: thread 是当前线程的伪句柄。
+            unsafe { SetThreadPriority(thread, THREAD_MODE_BACKGROUND_END) };
+        }
+    }
+}
+
+/// 本进程累计消耗的 CPU 时间（内核 + 用户，100 ns 精度）。删除的代价有一半在
+/// 内核/过滤驱动里，这个值能把“多加线程只是在排队”量出来。
+pub fn process_cpu_time() -> std::time::Duration {
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    // SAFETY: 伪句柄；四个出参都是有效且可写的。
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return std::time::Duration::ZERO;
+    }
+    let ticks = |time: &FileTime| (u64::from(time.high) << 32) | u64::from(time.low);
+    // FILETIME 的单位是 100 ns。
+    std::time::Duration::from_nanos(ticks(&kernel).saturating_add(ticks(&user)).saturating_mul(100))
+}
+
+/// Ctrl+C 的标志：处理函数只置位，遍历在下一个条目之前收手，已经删掉的留在原处。
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub fn cancel_flag() -> &'static AtomicBool {
+    &CANCEL
+}
+
+pub fn install_cancel_handler() {
+    unsafe extern "system" fn handler(_event: u32) -> i32 {
+        CANCEL.store(true, Ordering::Relaxed);
+        1
+    }
+    // SAFETY: handler 是符合签名的函数指针，并注册为本进程的控制台处理函数。
+    unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
+}

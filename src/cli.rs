@@ -1,0 +1,294 @@
+//! 命令行：与 GNU rm（git bash 里的 `rm`）同名的选项与语义，外加 rrm 自己的扩展。
+
+use std::ffi::OsString;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const HELP: &str = "\
+用法: rrm [选项]... 文件...
+删除（unlink）指定的文件。
+
+  -f, --force           忽略不存在的文件与参数，从不询问
+  -i                    每次删除之前都询问
+  -I                    删除超过三个文件、或递归删除之前询问一次
+      --interactive[=WHEN]
+                        按 WHEN 决定何时询问：never、once（等于 -I）、
+                        always（等于 -i）；不带 WHEN 时等于 always
+      --one-file-system 递归时跳过与起始参数不在同一个文件系统上的目录
+      --no-preserve-root
+                        不特殊对待卷根
+      --preserve-root   不删除卷根（默认）
+  -d, --dir             删除空目录
+  -r, -R, --recursive   递归删除目录及其内容
+  -v, --verbose         说明正在做什么
+  -h, --help            显示本帮助并退出
+      --version         显示版本信息并退出
+
+rrm 扩展:
+      --recycle         不永久删除，改为移入回收站（目录需配合 -r）
+                        （一次改名 + 一条 $I 记录，不逐个打开文件）
+  -j, --threads=N       递归删除的线程上限（默认 4，自适应会在此基础上降低）
+  -q, --quiet           不显示进度行（默认只在终端显示）
+
+路径写法（三种都支持）:
+  Windows   C:\\dir\\x   C:/dir/x   \\\\server\\share\\x   \\\\?\\C:\\x
+  Git Bash  /c/dir/x   /cygdrive/c/dir/x
+  WSL       /mnt/c/dir/x   \\\\wsl.localhost\\<发行版>\\home\\u\\x
+            /home/u/x      （仅当该路径在默认 WSL 发行版里存在时）
+
+退出状态:
+  0  全部删除成功
+  1  有文件无法删除、参数不合法，或删除了 '.' / '..'
+
+注意: 与 rm 一样，'~' 由 shell 展开，rrm 不做展开；'--' 之后的参数一律当作路径。
+";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interactive {
+    Never,
+    Once,
+    Always,
+}
+
+pub struct Options {
+    pub force: bool,
+    pub recursive: bool,
+    pub dir: bool,
+    pub verbose: bool,
+    pub one_file_system: bool,
+    pub preserve_root: bool,
+    pub interactive: Interactive,
+    pub recycle: bool,
+    pub threads: usize,
+    pub quiet: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            force: false,
+            recursive: false,
+            dir: false,
+            verbose: false,
+            one_file_system: false,
+            preserve_root: true,
+            interactive: Interactive::Never,
+            recycle: false,
+            threads: default_threads(),
+            quiet: false,
+        }
+    }
+}
+
+/// 默认并发上限：4（或更少的核）。删除的代价大半在文件系统与实时杀软里，
+/// 线程再多只是排队，自适应还会继续往下收。
+fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().min(4))
+}
+
+pub enum Parsed {
+    Run(Options, Vec<String>),
+    Help,
+    Version,
+}
+
+/// 解析参数；`Err` 里是完整的错误行（调用方补一句 “Try 'rrm --help'”）。
+pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String> {
+    let mut options = Options::default();
+    let mut operands: Vec<String> = Vec::new();
+    let mut only_operands = false;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy().into_owned();
+        if only_operands {
+            operands.push(text);
+            continue;
+        }
+        if text == "--" {
+            only_operands = true;
+            continue;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            match name {
+                "help" => return Ok(Parsed::Help),
+                "version" => return Ok(Parsed::Version),
+                "force" => {
+                    options.force = true;
+                    options.interactive = Interactive::Never;
+                }
+                "recursive" => options.recursive = true,
+                "dir" => options.dir = true,
+                "verbose" => options.verbose = true,
+                "one-file-system" => options.one_file_system = true,
+                "no-preserve-root" => options.preserve_root = false,
+                "preserve-root" => options.preserve_root = true,
+                "recycle" => options.recycle = true,
+                "quiet" => options.quiet = true,
+                "interactive" => {
+                    options.interactive = match value {
+                        None => Interactive::Always,
+                        Some("never") => Interactive::Never,
+                        Some("once") => Interactive::Once,
+                        Some("always") => Interactive::Always,
+                        Some(other) => {
+                            return Err(format!(
+                                "rrm: invalid argument '{other}' for '--interactive'"
+                            ));
+                        }
+                    };
+                }
+                "threads" => {
+                    let value = match value {
+                        Some(value) => value.to_owned(),
+                        None => next_value(&mut args, "--threads")?,
+                    };
+                    options.threads = parse_threads(&value)?;
+                }
+                _ => return Err(format!("rrm: unrecognized option '--{name}'")),
+            }
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            let mut chars = text.chars().skip(1);
+            while let Some(c) = chars.next() {
+                match c {
+                    'f' => {
+                        options.force = true;
+                        options.interactive = Interactive::Never;
+                    }
+                    'r' | 'R' => options.recursive = true,
+                    'd' => options.dir = true,
+                    'v' => options.verbose = true,
+                    'q' => options.quiet = true,
+                    'i' => options.interactive = Interactive::Always,
+                    'I' => options.interactive = Interactive::Once,
+                    'h' => return Ok(Parsed::Help),
+                    'j' => {
+                        let rest: String = chars.collect();
+                        let value = if rest.is_empty() {
+                            next_value(&mut args, "-j")?
+                        } else {
+                            rest
+                        };
+                        options.threads = parse_threads(&value)?;
+                        break;
+                    }
+                    other => return Err(format!("rrm: invalid option -- '{other}'")),
+                }
+            }
+            continue;
+        }
+        operands.push(text);
+    }
+    Ok(Parsed::Run(options, operands))
+}
+
+fn next_value<I: Iterator<Item = OsString>>(args: &mut I, option: &str) -> Result<String, String> {
+    args.next()
+        .map(|value| value.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("rrm: option '{option}' requires an argument"))
+}
+
+fn parse_threads(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(n) if (1..=64).contains(&n) => Ok(n),
+        _ => Err(format!("rrm: invalid thread count '{value}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Parsed, String> {
+        parse(args.iter().map(|a| OsString::from(*a)))
+    }
+
+    fn options(args: &[&str]) -> Options {
+        match parse_args(args).unwrap() {
+            Parsed::Run(options, _) => options,
+            _ => panic!("expected a run"),
+        }
+    }
+
+    #[test]
+    fn short_options_bundle_like_rm() {
+        let bundled = options(&["-rf", "x"]);
+        assert!(bundled.recursive && bundled.force);
+        let verbose = options(&["-rv", "x"]);
+        assert!(verbose.recursive && verbose.verbose);
+        let dir = options(&["-dr", "x"]);
+        assert!(dir.dir && dir.recursive);
+    }
+
+    #[test]
+    fn the_last_of_f_and_i_wins_for_prompting() {
+        assert_eq!(options(&["-if", "x"]).interactive, Interactive::Never);
+        assert_eq!(options(&["-fi", "x"]).interactive, Interactive::Always);
+        assert!(options(&["-fi", "x"]).force);
+    }
+
+    #[test]
+    fn interactive_forms() {
+        assert_eq!(options(&["--interactive", "x"]).interactive, Interactive::Always);
+        assert_eq!(
+            options(&["--interactive=never", "x"]).interactive,
+            Interactive::Never
+        );
+        assert_eq!(
+            options(&["--interactive=once", "x"]).interactive,
+            Interactive::Once
+        );
+        assert_eq!(options(&["-I", "x"]).interactive, Interactive::Once);
+        assert!(parse_args(&["--interactive=sometimes"]).is_err());
+    }
+
+    #[test]
+    fn double_dash_ends_options() {
+        match parse_args(&["-r", "--", "-f", "--help"]).unwrap() {
+            Parsed::Run(options, operands) => {
+                assert!(options.recursive && !options.force);
+                assert_eq!(operands, ["-f", "--help"]);
+            }
+            _ => panic!("expected a run"),
+        }
+    }
+
+    #[test]
+    fn unknown_options_are_errors() {
+        assert_eq!(
+            parse_args(&["-z"]).err().unwrap(),
+            "rrm: invalid option -- 'z'"
+        );
+        assert_eq!(
+            parse_args(&["--nope"]).err().unwrap(),
+            "rrm: unrecognized option '--nope'"
+        );
+    }
+
+    #[test]
+    fn help_and_version_win_over_the_rest() {
+        assert!(matches!(parse_args(&["-rf", "--help", "x"]).unwrap(), Parsed::Help));
+        assert!(matches!(parse_args(&["--version"]).unwrap(), Parsed::Version));
+        assert!(matches!(parse_args(&["-h"]).unwrap(), Parsed::Help));
+    }
+
+    #[test]
+    fn threads_take_a_value_either_way() {
+        assert_eq!(options(&["-j", "6", "x"]).threads, 6);
+        assert_eq!(options(&["-j6", "x"]).threads, 6);
+        assert_eq!(options(&["--threads=6", "x"]).threads, 6);
+        assert!(parse_args(&["-j", "0", "x"]).is_err());
+        assert!(parse_args(&["-j"]).is_err());
+    }
+
+    #[test]
+    fn preserve_root_is_the_default() {
+        assert!(options(&["-r", "x"]).preserve_root);
+        assert!(!options(&["-r", "--no-preserve-root", "x"]).preserve_root);
+    }
+}
