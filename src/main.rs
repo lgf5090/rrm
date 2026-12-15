@@ -181,44 +181,45 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
         .recycle
         .then(|| recycle::Batch::new(options.verbose));
     let mut cancelled = false;
-    // 脚本里的 `-r/-rf` 且无 `-v`：连续的递归目录操作数合并成一次多根遍历，共用线程池。
-    let fast = options.recursive
-        && !options.verbose
-        && options.interactive != Interactive::Always
-        && (options.force || !stdin_is_terminal())
-        && batch.is_none();
+    let exec = Execution::for_options(options, batch.is_some());
+    // 每个操作数只分类一次（属性/重开句柄结果缓存），执行阶段只消费 Target。
+    let mut states: Vec<State> = (0..mapped.len()).map(|_| State::Pending).collect();
     let mut index = 0;
     while index < mapped.len() {
         if win::cancel_flag().load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
-        if fast && let Some(root) = fast_dir_root(&mapped[index], options) {
+        ensure_classified(&mut states[index], &mapped[index], exec.direct_delete);
+        if exec.fast_batch
+            && let Some(root) = fast_root(&states[index])
+        {
             let mut roots = vec![root];
             index += 1;
             while index < mapped.len() {
                 if win::cancel_flag().load(Ordering::Relaxed) {
                     break;
                 }
-                match fast_dir_root(&mapped[index], options) {
+                ensure_classified(&mut states[index], &mapped[index], exec.direct_delete);
+                match fast_root(&states[index]) {
                     Some(next) => {
                         roots.push(next);
                         index += 1;
                     }
-                    None => break,
+                    None => {
+                        // 批次边界的非目录操作数：先释放判型时打开的句柄，轮到它时再打开。
+                        if let State::Target(target) = &mut states[index] {
+                            target.release_entry();
+                        }
+                        break;
+                    }
                 }
             }
             if win::cancel_flag().load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
-            let plan = purge::Plan {
-                threads: options.threads,
-                one_file_system: options.one_file_system,
-                quiet: options.quiet,
-                nice: options.nice,
-                verbose: false,
-            };
+            let plan = exec.plan(options, false);
             let report = purge::remove_trees(&roots, &plan);
             for (failed, error) in &report.failed {
                 // 归属于哪个根操作数，就按那个操作数的写法回显。
@@ -254,13 +255,32 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
             }
             continue;
         }
-        let code = remove_operand(&mapped[index], options, batch.as_mut());
+        let current = index;
+        let state = std::mem::replace(&mut states[current], State::Done);
         index += 1;
-        if code == 130 {
-            cancelled = true;
-            break;
+        match state {
+            State::Refused => {
+                eprintln!(
+                    "{}: refusing to remove '.' or '..' directory: skipping {}",
+                    prog(),
+                    quote(&mapped[current].display)
+                );
+                status = 1;
+            }
+            State::Failed(error) => {
+                let code = report_classify_failure(&mapped[current], options, &error);
+                status |= code;
+            }
+            State::Target(target) => {
+                let code = remove_target(&mapped[current], target, options, &exec, batch.as_mut());
+                if code == 130 {
+                    cancelled = true;
+                    break;
+                }
+                status |= code;
+            }
+            State::Pending | State::Done => {}
         }
-        status |= code;
     }
     if let Some(batch) = &batch {
         batch.finish();
@@ -271,113 +291,168 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
     status
 }
 
-/// 这个操作数能否走多根并行引擎：真实目录、且入口护栏不会拒绝（拒绝/报错交给逐项路径）。
-fn fast_dir_root(map: &Mapped, options: &Options) -> Option<PathBuf> {
-    if refuses_dot(&map.display) {
-        return None;
-    }
-    let path = map.base().to_path_buf();
-    if is_relative_operand(&map.display) && is_cwd_or_ancestor(&path) {
-        return None;
-    }
-    if options.preserve_root != PreserveRoot::None
-        && (is_volume_root(&path)
-            || (options.preserve_root == PreserveRoot::All && is_mount_point(&path)))
-    {
-        return None;
-    }
-    let native = win::verbatim_absolute(&path);
-    let (attrs, tag) = win::attribute_tag(&native).ok()?;
-    if ItemKind::of(attrs, tag) != ItemKind::Dir {
-        return None;
-    }
-    Some(path)
+/// 一次运行里由选项推导出的执行策略：`fast` 批次、单句柄删除与 `Plan` 构造只在这里决定。
+struct Execution {
+    /// 连续的递归目录操作数合并成一次多根并行遍历。
+    fast_batch: bool,
+    /// 无询问的顶层条目可一次打开同时完成判型与删除。
+    direct_delete: bool,
+    /// 递归树可走并行引擎（否则顺序遍历以便逐项询问/输出）。
+    tree_parallel: bool,
 }
 
-fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::Batch>) -> u8 {
+impl Execution {
+    fn for_options(options: &Options, has_batch: bool) -> Self {
+        Self::from_conditions(options, has_batch, stdin_is_terminal())
+    }
+
+    fn from_conditions(options: &Options, has_batch: bool, tty: bool) -> Self {
+        Self {
+            fast_batch: options.recursive
+                && !options.verbose
+                && options.interactive != Interactive::Always
+                && (options.force || !tty)
+                && !has_batch,
+            direct_delete: options.interactive == Interactive::Never
+                && (options.force || !tty)
+                && !has_batch,
+            tree_parallel: options.interactive != Interactive::Always && (options.force || !tty),
+        }
+    }
+
+    fn plan(&self, options: &Options, verbose: bool) -> purge::Plan {
+        purge::Plan {
+            threads: options.threads,
+            one_file_system: options.one_file_system,
+            quiet: options.quiet,
+            nice: options.nice,
+            verbose,
+        }
+    }
+}
+
+/// 一个操作数的一次性分类结果：后续删除/回收不再重新探测属性或重复打开。
+struct Target {
+    path: PathBuf,
+    native: PathBuf,
+    attrs: u32,
+    kind: ItemKind,
+    /// 无询问顶层非目录：判型时一并打开、可直接用同一句柄删除。
+    entry: Option<win::Entry>,
+}
+
+impl Target {
+    fn release_entry(&mut self) {
+        self.entry = None;
+    }
+}
+
+enum State {
+    Pending,
+    Target(Target),
+    /// 操作数原文是 `.`/`..`（含 Win32 归一化形式）或相对写法落在 cwd/祖先上。
+    Refused,
+    Failed(io::Error),
+    Done,
+}
+
+fn ensure_classified(slot: &mut State, map: &Mapped, direct_delete: bool) {
+    if matches!(slot, State::Pending) {
+        *slot = classify(map, direct_delete);
+    }
+}
+
+/// 一个操作数只在这里做入口护栏与判型：返回缓存结果，执行阶段直接消费。
+fn classify(map: &Mapped, direct_delete: bool) -> State {
     // GNU rm 按“操作数原文”拒绝 '.' / '..'：绝对化会先把它们规范化掉，
     // 必须在此之前判断；Win32 归一化还会把 `...`、`. `、`C:` 等也解析成 '.' / '..'。
     if refuses_dot(&map.display) {
-        eprintln!(
-            "{}: refusing to remove '.' or '..' directory: skipping {}",
-            prog(),
-            quote(&map.display)
-        );
-        return 1;
+        return State::Refused;
     }
     let path = map.base().to_path_buf();
     // 纵深防御：相对写法的操作数绝对化后若正好落在当前目录或其祖先上，同样拒绝。
     if is_relative_operand(&map.display) && is_cwd_or_ancestor(&path) {
+        return State::Refused;
+    }
+    // 所有文件系统操作都走 `\\?\`：超过 MAX_PATH、行尾点/空格这类名字才操作得了；
+    // 显示与写进 `$I` 的仍然是普通路径。
+    let native = win::verbatim_absolute(&path);
+    if direct_delete {
+        match win::Entry::open(&native, true) {
+            Ok(entry) => {
+                let attrs = entry.attrs;
+                let tag = entry.tag;
+                let kind = ItemKind::of(attrs, tag);
+                // 目录交给目录引擎重新打开；只有非目录保留 DELETE 句柄直接删。
+                let entry = (kind != ItemKind::Dir).then_some(entry);
+                return State::Target(Target {
+                    path,
+                    native,
+                    attrs,
+                    kind,
+                    entry,
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return State::Failed(e),
+            // 申请 DELETE 被拒（例如目录没有 DELETE ACL）：退回仅判型的旧路径。
+            Err(e) if e.raw_os_error() == Some(5) => {}
+            Err(e) => return State::Failed(e),
+        }
+    }
+    match win::attribute_tag(&native) {
+        Ok((attrs, tag)) => State::Target(Target {
+            path,
+            native,
+            attrs,
+            kind: ItemKind::of(attrs, tag),
+            entry: None,
+        }),
+        Err(e) => State::Failed(e),
+    }
+}
+
+fn fast_root(state: &State) -> Option<PathBuf> {
+    match state {
+        State::Target(target) if target.kind == ItemKind::Dir => Some(target.path.clone()),
+        _ => None,
+    }
+}
+
+fn report_classify_failure(map: &Mapped, options: &Options, error: &io::Error) -> u8 {
+    if error.kind() == io::ErrorKind::NotFound {
+        if options.force {
+            return 0;
+        }
         eprintln!(
-            "{}: refusing to remove '.' or '..' directory: skipping {}",
+            "{}: cannot remove {}: No such file or directory",
             prog(),
             quote(&map.display)
         );
         return 1;
     }
-    // 所有文件系统操作都走 `\\?\`：超过 MAX_PATH、行尾点/空格这类名字才操作得了；
-    // 显示与写进 `$I` 的仍然是普通路径。
-    let native = win::verbatim_absolute(&path);
-    let no_prompt = options.interactive == Interactive::Never
-        && (options.force || !stdin_is_terminal())
-        && batch.is_none();
-    // 无询问的顶层文件/链接：一次打开同时完成判型与删除（只读由 Ex 忽略）。
-    // 申请 DELETE 被拒（例如目录没有 DELETE ACL）时退回仅判型的旧路径，语义不变。
-    let entry = if no_prompt {
-        match win::Entry::open(&native, true) {
-            Ok(entry) => Some(entry),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if options.force {
-                    return 0;
-                }
-                eprintln!(
-                    "{}: cannot remove {}: No such file or directory",
-                    prog(),
-                    quote(&map.show(&path))
-                );
-                return 1;
-            }
-            Err(e) if e.raw_os_error() == Some(5) => None,
-            Err(e) => {
-                eprintln!(
-                    "{}: cannot remove {}: {}",
-                    prog(),
-                    quote(&map.show(&path)),
-                    reason(&e)
-                );
-                return 1;
-            }
-        }
-    } else {
-        None
-    };
-    let (attrs, tag) = match entry.as_ref() {
-        Some(entry) => (entry.attrs, entry.tag),
-        None => match win::attribute_tag(&native) {
-            Ok(pair) => pair,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if options.force {
-                    return 0;
-                }
-                eprintln!(
-                    "{}: cannot remove {}: No such file or directory",
-                    prog(),
-                    quote(&map.show(&path))
-                );
-                return 1;
-            }
-            Err(e) => {
-                eprintln!(
-                    "{}: cannot remove {}: {}",
-                    prog(),
-                    quote(&map.show(&path)),
-                    reason(&e)
-                );
-                return 1;
-            }
-        },
-    };
-    let kind = ItemKind::of(attrs, tag);
+    eprintln!(
+        "{}: cannot remove {}: {}",
+        prog(),
+        quote(&map.display),
+        reason(error)
+    );
+    1
+}
+
+fn remove_target(
+    map: &Mapped,
+    target: Target,
+    options: &Options,
+    exec: &Execution,
+    batch: Option<&mut recycle::Batch>,
+) -> u8 {
+    let Target {
+        path,
+        native,
+        attrs,
+        kind,
+        entry,
+    } = target;
 
     if kind != ItemKind::Dir {
         if !allow(map, kind, &path, attrs, options) {
@@ -405,6 +480,8 @@ fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::B
                 }
                 0
             }
+            // 判型后条目已消失（例如同一命令行前面已删除它的目录）：-f 静默。
+            Err(e) if options.force && e.kind() == io::ErrorKind::NotFound => 0,
             Err(e) => {
                 report(map, &path, &e);
                 1
@@ -468,23 +545,13 @@ fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::B
         }
         return recycle_one(map, &path, batch, options);
     }
-    remove_dir_tree(map, &native, options)
+    remove_dir_tree(map, &native, options, exec)
 }
 
 /// 递归删除一棵树：能确定不需要询问时走并行引擎（含并行 `-v`），否则顺序遍历以便逐项询问。
-fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options) -> u8 {
-    // 脚本（stdin 不是终端）里即使没加 -f，只读项也不会触发询问；没有 -i 就能走并行引擎。
-    let needs_prompt =
-        options.interactive == Interactive::Always || (!options.force && stdin_is_terminal());
-    let fast = !needs_prompt;
-    if fast {
-        let plan = purge::Plan {
-            threads: options.threads,
-            one_file_system: options.one_file_system,
-            quiet: options.quiet,
-            nice: options.nice,
-            verbose: options.verbose,
-        };
+fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options, exec: &Execution) -> u8 {
+    if exec.tree_parallel {
+        let plan = exec.plan(options, options.verbose);
         let report = purge::remove_tree(path, &plan);
         if options.verbose {
             let mut out = io::BufWriter::new(io::stdout().lock());
@@ -913,5 +980,53 @@ mod tests {
             strip_os_error_suffix("something failed (os error 32)".to_owned()),
             "something failed"
         );
+    }
+
+    #[test]
+    fn execution_policy_centralizes_parallel_and_direct_delete_conditions() {
+        let mut options = Options::default();
+        let exec = Execution::from_conditions(&options, false, false);
+        assert!(!exec.fast_batch);
+        assert!(exec.direct_delete);
+        assert!(exec.tree_parallel);
+
+        // 递归脚本场景：连续目录批次开启；-v 关闭批次但树内仍并行记录。
+        options.recursive = true;
+        let exec = Execution::from_conditions(&options, false, false);
+        assert!(exec.fast_batch && exec.direct_delete && exec.tree_parallel);
+        options.verbose = true;
+        let exec = Execution::from_conditions(&options, false, false);
+        assert!(!exec.fast_batch && exec.direct_delete && exec.tree_parallel);
+
+        // TTY 且无 -f：需要询问 → 批处理/单句柄删除关闭，树走顺序引擎。
+        options.verbose = false;
+        let exec = Execution::from_conditions(&options, false, true);
+        assert!(!exec.fast_batch && !exec.direct_delete && !exec.tree_parallel);
+        options.force = true;
+        let exec = Execution::from_conditions(&options, false, true);
+        assert!(exec.fast_batch && exec.direct_delete && exec.tree_parallel);
+
+        // -i always 关闭所有跳过询问的路径；--recycle 批处理关闭。
+        options.interactive = Interactive::Always;
+        let exec = Execution::from_conditions(&options, false, false);
+        assert!(!exec.fast_batch && !exec.direct_delete && !exec.tree_parallel);
+        options.interactive = Interactive::Never;
+        let exec = Execution::from_conditions(&options, true, false);
+        assert!(!exec.fast_batch && !exec.direct_delete && exec.tree_parallel);
+    }
+
+    #[test]
+    fn classification_refuses_dot_and_reports_missing_paths_once() {
+        let dot = paths::map(".").unwrap();
+        assert!(matches!(classify(&dot, true), State::Refused));
+
+        let missing =
+            std::env::temp_dir().join(format!("rrm-missing-classify-{}.txt", std::process::id()));
+        let _ = fs::remove_file(&missing);
+        let mapped = paths::map(&missing).unwrap();
+        match classify(&mapped, true) {
+            State::Failed(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+            _ => panic!("missing path should fail classification"),
+        }
     }
 }

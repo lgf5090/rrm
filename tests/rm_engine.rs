@@ -138,3 +138,23 @@ fn a_tree_of_many_sibling_dirs_deletes() {
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert!(!root.exists());
 }
+
+#[test]
+fn force_ignores_a_file_operand_already_removed_with_its_parent_dir() {
+    // 目录批次与后续文件操作数合并分类时，文件会随父目录先被删掉；
+    // `-f` 应像 rm 一样静默成功（退出 0），而不是报 No such file。
+    let sb = Sandbox::new("operand-overlap");
+    sb.file("d/a.txt", "x");
+    let dir = sb.path("d");
+    let file = sb.path("d/a.txt");
+    let out = run_with_timeout(
+        &[
+            "-rf",
+            dir.to_string_lossy().as_ref(),
+            file.to_string_lossy().as_ref(),
+        ],
+        60,
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d"));
+}

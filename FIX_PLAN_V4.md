@@ -62,11 +62,11 @@
   - `win::is_solid` 改为 `dir_parallel_allowed`：仅 `seek_penalty()==Some(true)` 确认机械盘才关闭目录级并行；UNC/WSL/可移动/未知默认开启。
   - 并行 links 跳过跨卷挂载点时置 `failed = true`，抑制祖先 `Directory not empty` 级联（与顺序 blocked 语义一致）。
   - 验证：`--bin rrm` 55 passed（新增 `directory_parallel_is_disabled_only_for_confirmed_rotational_disks`）；`rm_links` 7、`rm_basic` 28、`rm_engine` 8 passed；clippy 干净。
-  - 未做/风险：本机未创建真实跨卷挂载点，`--one-file-system` 跨卷/多卷仅代码与单测路径验证；`mount_target_volume` 长路径查询（FN-4 后半）见 T4.4。
+  - 未做/风险：本机未创建真实跨卷挂载点，`--one-file-system` 跨卷/多卷仅代码与单测路径验证；`mount_target_volume` 长路径查询（FN-4 后半）见 T4.4（已补 FSCTL 解析）。
 - [x] **T2.5 PF-3 + ENG-5 操作数分类/Top-level 句柄化（第一批）**：
   - 新增 `win::Entry`（一次 `CreateFileW(DELETE|READ_ATTRIBUTES|SYNCHRONIZE, OPEN_REPARSE_POINT)` + 句柄查属性/tag）；无询问且非 `--recycle` 的顶层文件/链接直接在同一句柄 Ex 删除，失败按 PermissionDenied/50/87 安全回退旧路径；DELETE 打开被拒（如目录 ACL）退回仅判型旧路径。
   - `fast_dir_root`/`remove_operand` 复用 `Mapped::base()`，不再重复 `std::path::absolute`；`is_volume_root` 对普通盘符/VerbatimDisk 有父目录时不再打开句柄（仅设备/UNC 类才查最终路径）。
-  - 静态计数结果：`rrm -f file` 2→**1** CREATE；`rrm -rf file` 5→**2**（无前导目录批次）；紧跟目录批次后 7→**3**（`fast_dir_root` 仍会在内外层各判一次，见 T4.5）。
+  - 静态计数结果（T4.5 后更新）：`rrm -f file` 2→**1** CREATE；`rrm -rf file` 5→**1**（T4.5 单次 `Entry::open` 判型并复用同一句柄删除）；紧跟目录批次后的文件操作数 7→**2**（T4.5：批次前瞻判型一次，释放句柄，执行时再打开删除；原为 3）。
   - 验证：`rm_basic` 28、`rm_links` 7、`rm_guards` 13、`rm_paths` 14 passed；clippy 干净。
 - [x] **T2.6 FN-9 错误文案与空操作数（高频部分）**：
   - `reason()` 增加 2/3/303、5/1920、19、32/33、123、145、206、267 映射；未映射错误去掉 `(os error N)` 后缀；空操作数输出 `No such file or directory`（`-f` 仍静默）。
@@ -107,7 +107,11 @@
   - 改用 `FSCTL_GET_REPARSE_POINT` 读取挂载点重解析数据，解析 SubstituteName（`\??\Volume{...}\...` 或 `\??\X:\...`）得到目标卷 GUID 名；同时支持 verbatim/普通路径候选、悬空 junction；替换只认真正卷挂载点的 `GetVolumeNameForVolumeMountPointW`。
   - 目标卷无法解析时按跨卷处理（fail-closed：`--one-file-system` 下跳过并提示，不静默删除归属不明的 MOUNT_POINT）。
   - 验证：`--bin rrm` 56 passed（新增合成重解析缓冲解析单测 + 真实同卷 junction 目标卷读取单测）；`rm_links` 7 passed（真实同卷 junction 仍正常删除）；clippy 干净。
-- [-] **T4.5 ENG-5 完整 `Target` 单入口重构**：延后。当前已完成 PF-3 核心收益（`-f` 2→1、`-rf` 5→2 CREATE）且 167 测试全绿；剩余“目录批次后的文件第 3 次 CREATE”与 `fast`/`Plan` 重复属结构性清理，单独大重构风险高、收益小，留作后续纯重构 PR。
+- [x] **T4.5 ENG-5 完整 `Target` 单入口重构**：
+  - `Execution::for_options` 集中推导 `fast_batch` / `direct_delete` / `tree_parallel` 与 `Plan` 构造（`remove_dir_tree` 也复用）；`classify()` 每个操作数只执行一次入口护栏与判型（`Entry::open` 或 `attribute_tag`），结果缓存到 `State`/`Target`；执行阶段仅消费 `Target`，删除 `fast_dir_root`/`remove_operand` 的重复探测。
+  - 目录批次前瞻遇到非目录时释放预留句柄（避免跨批次持有句柄干扰重叠删除），轮到该操作数时按原路径删除；`-f` 下判型后条目已被父目录批次删掉（`NotFound`）静默成功；`-i always` / 询问 / `--recycle` 条件保持原语义。
+  - 静态计数：`rrm -rf file` 2→1 CREATE；目录批次后文件 3→2；目录操作数仍为 2（判型 + 引擎打开）。
+  - 验证：全量 `cargo test` **171 passed**（58+28+23+9+13+18+7+14+1；新增 `execution_policy_centralizes_parallel_and_direct_delete_conditions`、`classification_refuses_dot_and_reports_missing_paths_once`、`force_ignores_a_file_operand_already_removed_with_its_parent_dir`）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 通过。
 - [-] **T4.6 FN-9 其余文案**：延后。高频 Win32 码/锁文件/空操作数与 `(os error N)` 已修；剩余路径映射/回收站中文提示与多根错误排序属低优先级文案统一。
 - [-] **T4.7 PF-6 进阶**：延后。已完成只读打开、懒打开栈、线程本地枚举缓冲与 sid 复用；并行 `tree_size`/size-only 迭代器需要额外并发设计与 ACL 实测环境，未在无真实回收站 ACL 条件下盲改。
 - [-] **T4.8 ENG-1 进阶**：延后。已落严格退出码、3 trials、MAD/min、子进程 CPU、dirs 语料与 cmd 基线；A/B 交替、更多语料、Defender/负载与 `RRM_STATS` 需较长基准会话，本轮未跑整套基准。
@@ -121,4 +125,5 @@
 | 2026-12-16 | T2.3 | 实测 Git rm：拒绝文件仍追问父目录；拒绝子目录/descend 不追问祖先 → 区分 `failed` 与 `blocked`，不把拒绝文件设 blocked。 |
 | 2026-12-16 | T2.4 | `dir_parallel_allowed` 仅 `seek_penalty==Some(true)` 关闭目录并行；多根按 `(across, root_volume)` 分组；`across=false` 只剩目录时保留 `notify_all` 防丢唤醒。 |
 | 2026-12-16 | T4.4 | 实测 `GetVolumeNameForVolumeMountPointW` 对同卷目录 junction 返回 87；改为 `FSCTL_GET_REPARSE_POINT` 解析 SubstituteName（实测 MountPoint 缓冲 PathBuffer 偏移 16、无 Flags 字段），同卷 junction 解析出当前卷、跨卷/未知 fail-closed。 |
-| 2026-12-16 | 最终 | 全量 `cargo test` **166 passed**（54+28+23+8+13+18+7+14+1；比 T3.4 时少 1 个被删除的回退单测）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check`、`python -m py_compile scripts/bench.py` 均通过；源代码零第三方依赖不变。 |
+| 2026-12-16 | T4.5 | Target 单入口重构完成：分类一次缓存、执行只消费 Target；批次边界释放 Entry 句柄避免重叠目录冲突，`-f` 下判型后 NotFound 静默；全量 **171 passed**。 |
+| 2026-12-16 | 最终 | 全量 `cargo test` **171 passed**（58+28+23+9+13+18+7+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |
