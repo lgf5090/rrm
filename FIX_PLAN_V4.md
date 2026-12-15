@@ -52,10 +52,11 @@
   - `work()` 仅 `finished`（active==0/cancelled）`notify_all`；有空槽且可领任务时 `notify_one`；`across=false` 且只剩目录任务时 `notify_all`（只有 Caller 能领，避免丢失唤醒）；`empty()` 后不再无条件全唤醒。
   - 决策：`paced()` 升档保留 `notify_all`（整次运行仅偶发几次，且等待者角色不同，`notify_one` 可能叫错 helper 导致 Caller 饿死；收益可忽略）。
   - 验证：`rm_engine` 8 passed（含 300 兄弟目录/200 层深树/超时测试）；`--bin rrm` 54 passed；clippy 干净。
-- [ ] **T2.3 FN-2 + FN-4 + FN-10 顺序引擎语义**：
-  - `Frame` 增 `blocked`：删除失败、descend 被拒、`--one-file-system` 跳过 → blocked 传播，不重复报祖先、不再询问祖先；文件 `-i` 被拒保持与 Git rm 实测一致（不设 blocked）。
-  - 空目录 `-i` 只问 `remove directory`（先 `list()` 判空；非空才 descend 询问）；顶层与树内统一。
-  - 测试：锁定文件 `-rv` 仅 1 条错误；拒绝 descend 无父追问且退出 0；空目录一问；与 Git rm 差分。
+- [x] **T2.3 FN-2 + FN-4 + FN-10 顺序引擎语义**：
+  - `Frame` 增 `failed`（真实删除错误：抑制祖先尝试与重复报错）与 `blocked`（拒绝 descend / 拒绝删子目录 / 跳过挂载点：不报错，抑制祖先询问与删除）；文件 `-i` 被拒保持与 Git rm 实测一致（不置 blocked，父目录仍问一次）。
+  - 空目录 `-i` 只问 `remove directory`（顺序引擎打开并 `list()` 后判空；顶层 descend 移入 `remove_tree_seq`）；非空才 descend 询问，拒绝则父帧 blocked。
+  - 验证：`rm_interactive` 18 passed（新增空目录单问、拒绝 descend 无父追问、拒绝文件仍问父目录、拒绝子目录不再问祖先、锁定文件仅 1 条错误）；`rm_diff_gitbash` 23 passed；clippy 干净。
+  - 与 v3 的差异：v3 称“拒绝文件后 GNU 不再问祖先/退出 0”已被实测否定，故 `allow(File)==false` 不置 blocked。
 - [ ] **T2.4 PF-4 + FN-3 多根按卷元数据与 `across` 策略**：
   - `Node` 记录所属根（或按卷分组）：`across` 仅对确认旋转介质关闭目录级并行（UNC/远程/可移动/未知默认开启）；`root_volume` 按根比较；`--one-file-system` 在多卷根下正确。
   - 测试：多根同卷 junction/挂载判定单测；现有同卷用例与基准不回退。

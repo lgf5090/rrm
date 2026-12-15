@@ -836,6 +836,25 @@ struct Frame {
     /// 这个目录的句柄：列出子项、删除文件/链接、最后删目录本身都走它。
     dir: win::Dir,
     children: Vec<Child>,
+    /// 子树里有真实删除错误：不尝试删本目录、不重复报错，把状态传给父帧。
+    failed: bool,
+    /// 子树被有意跳过（例如拒绝 descend、拒绝删子目录、--one-file-system 跳过）：
+    /// 不尝试删本目录、不提示、不报错，把状态传给父帧（GNU mark_ancestor_dirs 语义）。
+    blocked: bool,
+}
+
+impl Frame {
+    fn mark_failed_in_parent(stack: &mut [Frame]) {
+        if let Some(parent) = stack.last_mut() {
+            parent.failed = true;
+        }
+    }
+
+    fn mark_blocked_in_parent(stack: &mut [Frame]) {
+        if let Some(parent) = stack.last_mut() {
+            parent.blocked = true;
+        }
+    }
 }
 
 /// 顺序删除一棵树。返回是否被 Ctrl+C 中断。
@@ -863,6 +882,10 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
             return false;
         }
     };
+    // 与 GNU 一致：空目录不问 descend，直接进入后面的 remove directory 询问。
+    if !children.is_empty() && !sink.descend(top) {
+        return false;
+    }
     let root_volume = one_file_system
         .then(|| win::volume_name_of_root(top))
         .flatten();
@@ -871,6 +894,8 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
         attrs,
         dir,
         children,
+        failed: false,
+        blocked: false,
     }];
     loop {
         if cancelled() {
@@ -880,30 +905,42 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
             return false;
         };
         let Some(child) = frame.children.pop() else {
-            // 目录空了：询问并删掉它（起点目录也一样，GNU 会问“remove directory”）。
+            // 目录空了：按 failed/blocked 决定是否询问并删除（起点目录也一样）。
             let frame = stack.pop().unwrap();
+            if frame.failed {
+                Frame::mark_failed_in_parent(&mut stack);
+                continue;
+            }
+            if frame.blocked {
+                Frame::mark_blocked_in_parent(&mut stack);
+                continue;
+            }
             if sink.allow(ItemKind::Dir, &frame.path, frame.attrs) {
                 // 句柄带 DELETE 权，POSIX 语义下关闭最后一个引用时目录消失。
                 match frame.dir.delete() {
                     Ok(()) => sink.removed(ItemKind::Dir, &frame.path),
                     // 树内条目在遍历期间消失（例如链接目标/并发删除）：与并行引擎一致，静默忽略。
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => sink.failed(&frame.path, &e),
+                    Err(e) => {
+                        sink.failed(&frame.path, &e);
+                        Frame::mark_failed_in_parent(&mut stack);
+                    }
                 }
+            } else {
+                // 用户拒绝删这个子目录：目录仍非空，父目录不能再尝试/报错。
+                Frame::mark_blocked_in_parent(&mut stack);
             }
             continue;
         };
         let path = frame.path.join(child.os_name());
         match child.kind {
             Kind::Dir => {
-                if !sink.descend(&path) {
-                    continue;
-                }
                 let opened = match frame.dir.open_child_dir(&child.name) {
                     Ok(dir) => dir,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => {
                         sink.failed(&path, &e);
+                        frame.failed = true;
                         continue;
                     }
                 };
@@ -921,32 +958,51 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                                 crate::prog(),
                                 crate::quote(&win::plain(&path).to_string_lossy())
                             );
+                            frame.blocked = true;
                             continue;
                         }
                         if !sink.allow(ItemKind::Link, &path, child.attrs) {
+                            frame.blocked = true;
                             continue;
                         }
                         match frame.dir.remove_dir_link(&child.name) {
                             Ok(()) => sink.removed(ItemKind::Link, &path),
                             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) => sink.failed(&path, &e),
+                            Err(e) => {
+                                sink.failed(&path, &e);
+                                frame.failed = true;
+                            }
                         }
                         continue;
                     }
                     Err(e) => {
                         sink.failed(&path, &e);
+                        frame.failed = true;
                         continue;
                     }
                 }
-                match opened.list() {
-                    Ok(children) => stack.push(Frame {
-                        path,
-                        attrs: child.attrs,
-                        dir: opened,
-                        children,
-                    }),
-                    Err(e) => sink.failed(&path, &e),
+                let children = match opened.list() {
+                    Ok(children) => children,
+                    Err(e) => {
+                        sink.failed(&path, &e);
+                        frame.failed = true;
+                        continue;
+                    }
+                };
+                // 空目录不问 descend（GNU 只问 remove directory）；
+                // 非空目录先展开再问，拒绝则父目录也不尝试删除。
+                if !children.is_empty() && !sink.descend(&path) {
+                    frame.blocked = true;
+                    continue;
                 }
+                stack.push(Frame {
+                    path,
+                    attrs: child.attrs,
+                    dir: opened,
+                    children,
+                    failed: false,
+                    blocked: false,
+                });
             }
             Kind::DirLink => {
                 // --one-file-system：只跳过挂到其他卷的目录挂载点；同卷 junction / 目录
@@ -959,19 +1015,25 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                         crate::prog(),
                         crate::quote(&win::plain(&path).to_string_lossy())
                     );
+                    frame.blocked = true;
                     continue;
                 }
                 if !sink.allow(ItemKind::Link, &path, child.attrs) {
+                    frame.blocked = true;
                     continue;
                 }
                 match frame.dir.remove_dir_link(&child.name) {
                     Ok(()) => sink.removed(ItemKind::Link, &path),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => sink.failed(&path, &e),
+                    Err(e) => {
+                        sink.failed(&path, &e);
+                        frame.failed = true;
+                    }
                 }
             }
             Kind::File => {
                 if !sink.allow(ItemKind::File, &path, child.attrs) {
+                    // 拒绝删普通文件：父目录仍会被询问/尝试一次（与 Git rm 实测一致），不置 blocked。
                     continue;
                 }
                 // 删失败只在"相对删除本身走不通"时才按完整路径再来一次：只读项
@@ -987,7 +1049,10 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                 match result {
                     Ok(()) => sink.removed(ItemKind::File, &path),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => sink.failed(&path, &e),
+                    Err(e) => {
+                        sink.failed(&path, &e);
+                        frame.failed = true;
+                    }
                 }
             }
         }

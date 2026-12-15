@@ -50,6 +50,91 @@ fn i_asks_before_descending_into_a_directory() {
 }
 
 #[test]
+fn i_empty_directory_is_asked_only_once() {
+    // GNU 对空目录不问 descend，直接问 remove directory。
+    let sb = Sandbox::new("i-empty-dir");
+    let dir = sb.dir("empty");
+    let out = run(&["-ri", dir.to_string_lossy().as_ref()], Some("y\n"));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!out.stderr_has("descend into directory"), "{}", out.stderr);
+    assert!(out.stderr_has("remove directory"), "{}", out.stderr);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn refusing_to_descend_does_not_prompt_for_ancestors() {
+    let sb = Sandbox::new("i-refuse-descend");
+    sb.file("a/sub/f.txt", "x");
+    let a = sb.path("a");
+    // 进入 a，但拒绝进入 sub：GNU 直接停止（退出 0），不再问/删 a。
+    let out = run(&["-ri", a.to_string_lossy().as_ref()], Some("y\nn\n"));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(out.stderr_has("descend into directory"), "{}", out.stderr);
+    assert!(!out.stderr_has("remove directory"), "{}", out.stderr);
+    assert!(!out.stderr_has("cannot remove"), "{}", out.stderr);
+    assert!(sb.exists("a/sub/f.txt"));
+}
+
+#[test]
+fn declining_a_file_still_prompts_for_its_parent_like_git_rm() {
+    // 实测 Git rm：拒绝删文件后仍会问 remove directory，答 yes 后报 Directory not empty。
+    let sb = Sandbox::new("i-decline-file");
+    sb.file("d/f.txt", "x");
+    let dir = sb.path("d");
+    let out = run(&["-ri", dir.to_string_lossy().as_ref()], Some("y\nn\ny\n"));
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    assert!(out.stderr_has("remove directory"), "{}", out.stderr);
+    assert!(out.stderr_has("Directory not empty"), "{}", out.stderr);
+    assert!(sb.exists("d/f.txt"));
+}
+
+#[test]
+fn declining_a_child_directory_does_not_prompt_for_ancestors() {
+    let sb = Sandbox::new("i-decline-child-dir");
+    let sub = sb.dir("a/sub");
+    let a = sb.path("a");
+    // 进入 a；对空子目录 sub 的 remove directory 答 n：不再问 a，退出 0。
+    let out = run(&["-ri", a.to_string_lossy().as_ref()], Some("y\nn\n"));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(
+        out.stderr_has(&format!("remove directory '{}'", sub.display())),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr_has(&format!("remove directory '{}'", a.display())),
+        "{}",
+        out.stderr
+    );
+    assert!(!out.stderr_has("cannot remove"), "{}", out.stderr);
+    assert!(sub.exists());
+}
+
+#[test]
+fn sequential_failure_does_not_cascade_to_ancestors() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let sb = Sandbox::new("seq-cascade");
+    let locked = sb.file("a/b/c/locked.txt", "x");
+    sb.file("a/b/c/ok.txt", "x");
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+    let out = run(&["-rv", sb.path("a").to_string_lossy().as_ref()], None);
+    drop(handle);
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    assert_eq!(
+        out.stderr.matches("cannot remove").count(),
+        1,
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr_has("locked.txt"), "{}", out.stderr);
+    assert!(!out.stderr_has("Directory not empty"), "{}", out.stderr);
+}
+
+#[test]
 fn interactive_once_asks_for_more_than_three_operands() {
     let sb = Sandbox::new("I-many");
     let files: Vec<_> = (0..4).map(|i| sb.file(&format!("f{i}.txt"), "x")).collect();

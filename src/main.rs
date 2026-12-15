@@ -427,14 +427,6 @@ fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::B
         }
         return recycle_one(map, &path, batch, options);
     }
-    if options.interactive == Interactive::Always
-        && !ask(&format!(
-            "descend into directory {}? ",
-            quote(&map.show(&path))
-        ))
-    {
-        return 0;
-    }
     remove_dir_tree(map, &native, options)
 }
 
