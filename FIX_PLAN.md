@@ -174,7 +174,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T3.5 argv[0] 程序名 + `OsString` 操作数（F-11/F-12） | 3 | P2 | T0.1 | `[ ]` | 4h | | | | | |
 | T3.6 长选项严格解析 + 前缀缩写 + `=all`（F-13） | 3 | P2 | T0.1 | `[ ]` | 2h | | | | | |
 | T3.7 `//server/share` 支持、拒绝 `\\.\`（F-14） | 3 | P2 | T0.1 | `[ ]` | 1h | | | | | |
-| T3.8 WSL 映射显式化/歧义消除（S-5） | 3 | P1 | T0.1 | `[ ]` | 2h | | | | | |
+| T3.8 WSL 映射显式化/歧义消除（S-5） | 3 | P1 | T0.1 | `[x]` | 2h | 0.3h | | 2026-12-15 | fix(paths): WSL 前缀缓存与发行版名校验，Git Bash 下不探测 WSL（S-5） | 单测覆盖 |
 | T3.9 回收站完善与测试（R-1..R-8/E-3） | 3 | P0 | T0.1 | `[ ]` | 1d | | | | | |
 | T3.10 测试补齐 + CI + 基准冒烟（E-3..E-8） | 3 | P1 | 各对应任务 | `[ ]` | 1d | | | | | |
 
@@ -1006,7 +1006,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **进度记录**：2026-12-15 完成。`paths::map`：`//server/share/x` → `\\server\share\x`（`Flavor::Unc`）；`//?/C:/x` → `\\?\C://x`；`//./...` 与 `\\.\...` 明确报 `不支持设备路径；请使用普通盘符路径或 \\?\ 前缀`。“纯斜杠” `/`、`//`、`///` 仍走原来的“不是 Windows 路径”报错（仅当 `//` 后含非 `/` 字符才按 UNC 解析）。
   - 新增单测：`forward_slash_unc_and_verbatim_are_normalized`、`device_paths_are_rejected_with_a_hint`。`cargo test --bin rrm` 46 passed，clippy 干净。
 
-### T3.8 WSL 映射显式化/歧义消除（S-5） `[ ]`
+### T3.8 WSL 映射显式化/歧义消除（S-5） `[x]`
 
 - **优先级/预计/依赖**：P1 / 2h / T0.1 ｜ **对应报告**：S-5
 - **改法**：
@@ -1015,7 +1015,8 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   3. 可选新增 `--wsl` 强制按 WSL 映射（配合 `RRM_WSL_DISTRO`）。
 - **验收标准**：Git Bash（`MSYSTEM` 设置）下 `rrm /tmp/x` 不再去探测 WSL，而是报错提示；cmd/PowerShell 下行为不变；`RRM_WSL_DISTRO=..\..` 被忽略。
 - **新增测试**：`paths.rs` 单测（构造 `MSYSTEM` 不便，可把判定抽成 `fn should_probe_wsl(env_has_msystem: bool, distro: Option<&str>) -> bool` 单测）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`wsl_bases()` 改为 `OnceLock` 缓存 `&'static [String]`；新增 `valid_wsl_distro`（非空、非 `.`/`..`、不含 `\ / :`），`RRM_WSL_DISTRO` 非法时忽略并告警（用 `prog()`），默认发行版名也经校验；新增 `should_probe_wsl(msystem, explicit_distro)`：`MSYSTEM` 存在且没有合法显式 `RRM_WSL_DISTRO` 时，裸 POSIX 路径直接报错并提示 `/c/...` 或 `cygpath -w`，cmd/PowerShell 下保持探测默认 WSL 发行版；显式指定合法发行版时 Git Bash 下也按 WSL 映射。未实现可选 `--wsl` 强制开关（现有 `RRM_WSL_DISTRO` 已覆盖该需求）。README 路径节同步说明。
+  - 新增单测：`wsl_distro_validation_and_msystem_gate`（发行版名校验 + MSYSTEM/显式发行版判定）。`cargo test --bin rrm` 47 passed，clippy 干净。
 
 ### T3.9 回收站完善与测试（R-1..R-8 / E-3） `[ ]`
 

@@ -14,6 +14,7 @@
 //! 不做“猜一个盘符”的危险推断。
 
 use std::ffi::{OsStr, OsString};
+use std::sync::OnceLock;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,6 +193,18 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
                 "无法映射到 Windows 路径（'/' 不是 Windows 路径；Git Bash 请写成 /c/...，WSL 请写成 /mnt/c/...）",
             );
         }
+        // Git Bash（MSYSTEM 存在）里的 /tmp、/home 是 MSYS 自己的；不去猜 WSL 发行版。
+        // 显式设置合法 RRM_WSL_DISTRO 时才按用户意图探测。
+        let explicit = std::env::var("RRM_WSL_DISTRO")
+            .ok()
+            .map(|name| name.trim().to_owned())
+            .filter(|name| valid_wsl_distro(name));
+        let msystem = std::env::var_os("MSYSTEM").is_some();
+        if !should_probe_wsl(msystem, explicit.as_deref()) {
+            return fail(
+                "无法映射到 Windows 路径（Git Bash 下请写成 /c/... 或用 cygpath -w 转换；WSL 路径请写成 /mnt/c/...）",
+            );
+        }
         for base in wsl_bases() {
             let candidate = PathBuf::from(format!(
                 "{base}{}",
@@ -239,26 +252,51 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
         .then(|| &text[prefix.len()..])
 }
 
-/// 可以尝试的 WSL 路径前缀，按优先级：`RRM_WSL_DISTRO`、默认发行版、
+/// 发行版名只允许作为 UNC 的一段：非空、不是 `.`/`..`、不含 `\ / :`。
+fn valid_wsl_distro(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['\\', '/', ':'])
+}
+
+/// 裸 POSIX 路径要不要去探测 WSL：Git Bash（MSYSTEM）下默认不探测，
+/// 除非用户显式给了合法的 RRM_WSL_DISTRO。
+fn should_probe_wsl(msystem: bool, explicit_distro: Option<&str>) -> bool {
+    explicit_distro.is_some() || !msystem
+}
+
+/// 可以尝试的 WSL 路径前缀（缓存一次），按优先级：`RRM_WSL_DISTRO`、默认发行版，
 /// 以及两种 UNC 名字空间。
-fn wsl_bases() -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    if let Ok(name) = std::env::var("RRM_WSL_DISTRO")
-        && !name.trim().is_empty()
-    {
-        names.push(name.trim().to_owned());
-    }
-    if let Some(name) = crate::win::default_wsl_distro()
-        && !names.iter().any(|known| known.eq_ignore_ascii_case(&name))
-    {
-        names.push(name);
-    }
-    let mut bases = Vec::new();
-    for name in names {
-        bases.push(format!(r"\\wsl.localhost\{name}\"));
-        bases.push(format!(r"\\wsl$\{name}\"));
-    }
-    bases
+fn wsl_bases() -> &'static [String] {
+    static BASES: OnceLock<Vec<String>> = OnceLock::new();
+    BASES.get_or_init(|| {
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(raw) = std::env::var("RRM_WSL_DISTRO") {
+            let name = raw.trim();
+            if valid_wsl_distro(name) {
+                names.push(name.to_owned());
+            } else if !name.is_empty() {
+                eprintln!(
+                    "{}: ignoring invalid RRM_WSL_DISTRO {:?}",
+                    crate::prog(),
+                    raw
+                );
+            }
+        }
+        if let Some(name) = crate::win::default_wsl_distro()
+            && valid_wsl_distro(&name)
+            && !names.iter().any(|known| known.eq_ignore_ascii_case(&name))
+        {
+            names.push(name);
+        }
+        let mut bases = Vec::new();
+        for name in names {
+            bases.push(format!(r"\\wsl.localhost\{name}\"));
+            bases.push(format!(r"\\wsl$\{name}\"));
+        }
+        bases
+    })
 }
 
 #[cfg(test)]
@@ -332,6 +370,20 @@ mod tests {
         for text in ["/", "//", "///"] {
             assert!(map(text).is_err(), "{text} 不该被映射");
         }
+    }
+
+    #[test]
+    fn wsl_distro_validation_and_msystem_gate() {
+        assert!(valid_wsl_distro("Ubuntu-22.04"));
+        assert!(!valid_wsl_distro(""));
+        assert!(!valid_wsl_distro("."));
+        assert!(!valid_wsl_distro(".."));
+        assert!(!valid_wsl_distro(r"..\.."));
+        assert!(!valid_wsl_distro("a/b"));
+        assert!(!valid_wsl_distro("a:b"));
+        assert!(should_probe_wsl(false, None));
+        assert!(!should_probe_wsl(true, None));
+        assert!(should_probe_wsl(true, Some("Ubuntu")));
     }
 
     #[test]
