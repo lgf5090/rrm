@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -95,9 +95,12 @@ impl Batch {
             return Err("链接或云占位符，交给资源管理器".to_owned());
         }
         let is_dir = win::is_dir(attrs);
-        // 记录里要写文件夹的总大小；只看目录列表，不打开文件。
+        // 记录里要写文件夹的总大小；只看目录列表，不打开文件。超过容量上限即提前收手。
+        let limit = drive
+            .max_mb
+            .map(|mb| u64::from(mb).saturating_mul(1024 * 1024));
         let (size, files) = if is_dir {
-            win::tree_size(&verbatim).ok_or_else(|| "子树里有文件夹列不出来".to_owned())?
+            win::tree_size(&verbatim, limit).ok_or_else(|| "子树里有文件夹列不出来".to_owned())?
         } else {
             let len = fs::symlink_metadata(&verbatim)
                 .map_err(|e| e.to_string())?
@@ -187,10 +190,11 @@ fn layout_ok(bin: &Path, cache: &mut HashMap<PathBuf, bool>) -> bool {
                     continue;
                 }
                 seen += 1;
-                let version = fs::read(entry.path()).ok().and_then(|bytes| {
-                    let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
-                    Some(i64::from_le_bytes(head))
-                });
+                let mut head = [0u8; 8];
+                let version = fs::File::open(entry.path())
+                    .and_then(|mut file| file.read_exact(&mut head))
+                    .ok()
+                    .map(|()| i64::from_le_bytes(head));
                 if version != Some(VERSION) {
                     verdict = false;
                     break;

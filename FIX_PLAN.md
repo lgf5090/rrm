@@ -166,7 +166,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） | 2 | P0 | T2.2, T2.4, T2.5, T0.2 | `[x]` | 3–5d | 1.2h | | 2026-12-15 | perf(win,purge): 单句柄目录引擎（NtQueryDirectoryFile + 句柄删目录）（P-1/S-2/F-4） | 基准噪声内，S-2 回退不再覆盖目录 |
 | T2.8 多操作数并行 / 多根 Walk（P-9） | 2 | P2 | T2.7 | `[ ]` | 1d | | | | | 可延后 |
 | T2.9 自适应调速改进（P-10） | 2 | P2 | T0.2, T2.3 | `[ ]` | 4h | | | | | |
-| T2.10 回收站 `tree_size` 限值/取消/头部读（P-12） | 2 | P2 | T0.1 | `[ ]` | 2h | | | | | |
+| T2.10 回收站 `tree_size` 限值/取消/头部读（P-12） | 2 | P2 | T0.1 | `[x]` | 2h | 0.3h | | 2026-12-15 | perf(recycle): tree_size 支持上限提前返回，$I 头部按 8 字节读（P-12） | 单测覆盖 |
 | T3.1 重解析点按 tag 判定（F-4/R-6） | 3 | P1 | T2.7 或独立 | `[ ]` | 2h | | | | | |
 | T3.2 `--one-file-system` 语义与提示（F-7） | 3 | P1 | T3.1 | `[ ]` | 3h | | | | | |
 | T3.3 询问措辞（F-8） | 3 | P2 | T0.1 | `[ ]` | 1.5h | | | | | |
@@ -870,7 +870,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **验收标准**：`bench.py` 3 轮：默认不慢于现版本（≤3.08 s 或至少 −2%），`-j 1` 不变；`-j 8` 仍快于默认或持平。
 - **进度记录**：待办。
 
-### T2.10 回收站 `tree_size` 限值/取消/头部读（P-12） `[ ]`
+### T2.10 回收站 `tree_size` 限值/取消/头部读（P-12） `[x]`
 
 - **优先级/预计/依赖**：P2 / 2h / T0.1 ｜ **对应报告**：P-12、F-2
 - **涉及位置**：`src/win.rs:503-522`、`src/recycle.rs:99-115,176-210`
@@ -880,7 +880,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   3. `layout_ok`：`fs::read(entry.path())` 改为 `File::open` + `read_exact(&mut [0u8; 8])`（读不到按 `None` 处理，与现状一致）。
 - **验收标准**：现有回收站行为不变；构造一个 `MaxCapacity` 很小的场景（或单测 `tree_size` 的 limit 参数）验证超限提前返回。
 - **新增测试**：`win.rs` 或 `recycle.rs` 单测：临时目录若干文件，`tree_size(dir, Some(1))` 返回的 bytes > 1 且不遍历完全部（可用大量文件粗略验证耗时）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`win::tree_size(dir, limit: Option<u64>)` 累加后超限立即返回；`recycle::recycle` 由 `drive.max_mb` 算 `limit` 传入（取消时返回 None，`recycle_one` 静默 130 不变）；`layout_ok` 改为 `File::open + read_exact(&mut [0u8;8])`。单测 `tree_size_stops_once_the_limit_is_exceeded`（20×4 字节，limit 10 提前返回）。`cargo test` 120 passed，clippy 干净。
 
 ---
 

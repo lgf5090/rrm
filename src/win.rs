@@ -792,7 +792,8 @@ pub fn attributes(path: &Path) -> io::Result<u32> {
 }
 
 /// 子树里文件的总字节数与个数（只看目录列表，不打开文件；不跟随链接）。
-pub fn tree_size(dir: &Path) -> Option<(u64, u64)> {
+/// `limit` 给定时，累计字节一旦超过它就提前返回（回收站容量检查不必扫完整棵树）。
+pub fn tree_size(dir: &Path, limit: Option<u64>) -> Option<(u64, u64)> {
     let root = open_dir_handle(dir).ok()?;
     let mut bytes = 0u64;
     let mut files = 0u64;
@@ -812,6 +813,9 @@ pub fn tree_size(dir: &Path) -> Option<(u64, u64)> {
                     if child.attrs & ATTR_REPARSE == 0 {
                         bytes = bytes.saturating_add(child.size);
                         files += 1;
+                        if limit.is_some_and(|max| bytes > max) {
+                            return Some((bytes, files));
+                        }
                     }
                 }
             }
@@ -1306,6 +1310,22 @@ mod tests {
         let entries = handle.list().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(entries.len(), n, "large dir listing truncated");
+    }
+
+    #[test]
+    fn tree_size_stops_once_the_limit_is_exceeded() {
+        let dir = std::env::temp_dir().join(format!("rrm-win-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..20 {
+            fs::write(dir.join(format!("f{i:02}.txt")), b"abcd").unwrap();
+        }
+        let (all_bytes, all_files) = tree_size(&dir, None).unwrap();
+        assert_eq!((all_bytes, all_files), (80, 20));
+        let (early_bytes, early_files) = tree_size(&dir, Some(10)).unwrap();
+        assert!(early_bytes > 10, "bytes={early_bytes}");
+        assert!(early_files < 20, "应提前返回: files={early_files}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
