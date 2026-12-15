@@ -4,7 +4,7 @@
 //! 目录枚举用 `FindFirstFileExW`（basic info + large fetch），一次拿到名字、属性和大小，
 //! 与 Arke 的 `RealFs::read_dir` 是同一个思路：删除时不需要再对每个条目 stat。
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
@@ -299,10 +299,18 @@ fn sh_change_notify() -> Option<SHChangeNotifyFn> {
 /// 一个目录条目：名字、属性与大小都来自目录列表本身（不对每个条目单独 stat）。
 /// 只保留名字，完整路径在要删它的时候才拼出来：大文件夹里能省掉几万条路径的分配与拷贝。
 pub struct Child {
-    pub name: OsString,
+    /// UTF-16 名字（不含结尾 0）：删除时直接填进 `UNICODE_STRING`，不再来回转码分配。
+    pub name: Box<[u16]>,
     pub attrs: u32,
     pub size: u64,
     pub kind: Kind,
+}
+
+impl Child {
+    /// 需要拼路径 / 报错时才把名字转回 `OsString`（每目录少量）。
+    pub fn os_name(&self) -> OsString {
+        OsString::from_wide(&self.name)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -474,7 +482,7 @@ pub fn list(dir: &Path) -> io::Result<Vec<Child>> {
                 _ => Kind::File,
             };
             out.push(Child {
-                name: OsString::from_wide(units),
+                name: units.to_vec().into_boxed_slice(),
                 attrs,
                 size: (u64::from(data.size_high) << 32) | u64::from(data.size_low),
                 kind,
@@ -536,13 +544,14 @@ impl Dir {
     /// 所以这里打开、标记、立刻关闭：语义与 `DeleteFileW` 一致。
     /// 只读文件会得到 `PermissionDenied`（NT 的 `STATUS_CANNOT_DELETE`），
     /// 与 `DeleteFile` 一样，需要调用方先清掉只读属性。
-    pub fn remove_file(&self, name: &OsStr) -> io::Result<()> {
-        let mut units: Vec<u16> = name.encode_wide().collect();
-        let bytes = (units.len() * 2) as u16;
+    pub fn remove_file(&self, name: &[u16]) -> io::Result<()> {
+        debug_assert!(name.len() * 2 <= u16::MAX as usize);
+        let bytes = (name.len() * 2) as u16;
         let mut text = UnicodeString {
             length: bytes,
             maximum_length: bytes,
-            buffer: units.as_mut_ptr(),
+            // NtOpenFile 只读这个名字缓冲，不会写它。
+            buffer: name.as_ptr() as *mut u16,
         };
         let mut attributes = ObjectAttributes {
             length: std::mem::size_of::<ObjectAttributes>() as u32,
@@ -663,7 +672,7 @@ pub fn tree_size(dir: &Path) -> Option<(u64, u64)> {
         }
         for child in list(&current).ok()? {
             match child.kind {
-                Kind::Dir => pending.push(current.join(&child.name)),
+                Kind::Dir => pending.push(current.join(child.os_name())),
                 Kind::DirLink => {}
                 Kind::File => {
                     if child.attrs & ATTR_REPARSE == 0 {

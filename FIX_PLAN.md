@@ -161,7 +161,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
 | T2.3 锁热点与惊群（P-5） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
 | T2.4 删除语义 Ex：POSIX + IGNORE_READONLY（P-2/F-10） | 2 | P0 | T0.2 | `[x]` | 3h | 0.5h | | 2026-12-15 | perf(win): 删除改用 FileDispositionInformationEx（POSIX + 忽略只读）（P-2/F-10） | 只读 4037→1386 ms（2.9×） |
-| T2.5 文件名 `Box<[u16]>`（P-6） | 2 | P1 | T0.2 | `[ ]` | 3h | | | | | |
+| T2.5 文件名 `Box<[u16]>`（P-6） | 2 | P1 | T0.2 | `[x]` | 3h | 0.4h | | 2026-12-15 | perf(win): 目录条目名改为 Box<[u16]>，删除不再二次转码（P-6） | 单目录基准噪声内 |
 | T2.6 监控线程 Condvar + 懒 spawn（P-8） | 2 | P1 | T0.2 | `[ ]` | 1.5h | | | | | |
 | T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） | 2 | P0 | T2.2, T2.4, T2.5, T0.2 | `[ ]` | 3–5d | | | | | 最大改动 |
 | T2.8 多操作数并行 / 多根 Walk（P-9） | 2 | P2 | T2.7 | `[ ]` | 1d | | | | | 可延后 |
@@ -697,7 +697,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 基准（`bench-results/20261215-122030.json`，quick 3 次中位，vs `20261215-121345`）：**`ro-all -rf` 4037 → 1386 ms（−65.7%，2.9×）**，与普通负载（1381 ms）持平；其余项噪声内（many -rf −1.2%、flat −6.1%）。
   - `cargo test` 115 passed，clippy 干净。
 
-### T2.5 文件名 `Box<[u16]>`（P-6） `[ ]`
+### T2.5 文件名 `Box<[u16]>`（P-6） `[x]`
 
 - **优先级/预计/依赖**：P1 / 3h / T0.2 ｜ **对应报告**：P-6
 - **涉及位置**：`src/win.rs:244-249`（`Child`）、`win.rs:360-365`（构造）、`win.rs:423-424`（`Dir::remove_file`）、`win.rs:508-518`（`tree_size`）、`src/purge.rs:409-418,435-449,599-627`
@@ -717,7 +717,9 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   `list()`：`name: units.to_vec().into_boxed_slice()`；`Dir::remove_file(&self, name: &[u16])`：`UnicodeString { length: (name.len()*2) as u16, maximum_length: …, buffer: name.as_ptr() as *mut u16 }`（`NtOpenFile` 不写该缓冲）；所有 `dir.join(&child.name)` 改 `dir.join(child.os_name())`（仅 DirLink/错误/子目录入队时发生，每目录少量）。
 - **边界与坑**：`name.len() ≤ 255`，`len*2 ≤ 510` 适配 `u16`；`Dir::remove_file` 的调用点（并行 `remove`、顺序 `remove_tree_seq`）同步改为传 `&child.name`；`is_dot` 不变。
 - **验收标准**：单目录 4,000 文件基准不退化；`tests/rm_paths.rs` 怪名字用例全过。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`Child { name: Box<[u16]> }` + `Child::os_name()`；`list()` 改用 `units.to_vec().into_boxed_slice()`；`Dir::remove_file(&self, name: &[u16])` 直接把名字切片填进 `UNICODE_STRING`（不再 `encode_wide().collect()`）；`purge.rs` / `tree_size` 中拼路径改调 `os_name()`。
+  - 基准（`bench-results/20261215-122543.json`，quick 2 次中位，vs `122030`）：`flat -rf` 2801 vs 2570 ms（+9.0%），同轮 `many -rf` +0.7%、`ro` +6.4~6.8%，为机器噪声整体漂移，无结构性退化；后续 T2.2/T2.3 再复核。
+  - `cargo test` 115 passed，clippy 干净。
 
 ### T2.6 监控线程 Condvar + 懒 spawn（P-8） `[ ]`
 

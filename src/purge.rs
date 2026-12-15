@@ -420,7 +420,7 @@ impl Walk<'_> {
         for child in folders.into_iter().rev() {
             let at = queue.nodes.len();
             queue.nodes.push(Node {
-                path: path.join(&child.name),
+                path: path.join(child.os_name()),
                 parent: Some(node),
                 left: 0,
                 failed: false,
@@ -447,7 +447,7 @@ impl Walk<'_> {
                     if self.one_file_system {
                         continue;
                     }
-                    fs::remove_dir(dir.join(&child.name))
+                    fs::remove_dir(dir.join(child.os_name()))
                 }
                 Kind::Dir => continue,
                 Kind::File => match &handle {
@@ -455,12 +455,12 @@ impl Walk<'_> {
                     // （PermissionDenied）要清属性，少数文件系统不支持相对打开时也能照旧删掉。
                     Some(handle) => handle.remove_file(&child.name).or_else(|e| {
                         if may_fallback_to_path(&e) {
-                            remove_writable(&dir.join(&child.name), unlink_file)
+                            remove_writable(&dir.join(child.os_name()), unlink_file)
                         } else {
                             Err(e)
                         }
                     }),
-                    None => remove_writable(&dir.join(&child.name), unlink_file),
+                    None => remove_writable(&dir.join(child.os_name()), unlink_file),
                 },
             };
             match result {
@@ -471,7 +471,7 @@ impl Walk<'_> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
                     // 路径只在真要报错时才拼：成功路径上一个 PathBuf 都不用分配。
-                    self.report(win::plain(&dir.join(&child.name)), e);
+                    self.report(win::plain(&dir.join(child.os_name())), e);
                     failed = true;
                 }
             }
@@ -614,7 +614,7 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
             }
             continue;
         };
-        let path = frame.path.join(&child.name);
+        let path = frame.path.join(child.os_name());
         match child.kind {
             Kind::Dir => {
                 if !sink.descend(&path) {
