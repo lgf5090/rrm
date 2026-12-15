@@ -963,7 +963,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **进度记录**：2026-12-15 完成。`Mapped::show` 分隔符改为：原文含 `/` 不含 `\` 时用 `/`，否则按 flavor（Windows/Unc `\`，Msys/Wsl `/`）——`-rv build/` 输出 `removed 'build/obj/x.o'`；`main::quote(name)` 普通名 `'name'`，含控制字符（`char::is_control()`）/单引号时用 `$'...'`，转义 `\n \r \t \\ \'`，其余控制字符按 UTF-8 字节 `\xNN`；所有 `removed`/`cannot remove`/询问/`recycled`/`skipping`/拒绝 `.` 的输出统一走 `quote()`；`recycle.rs` 删除 verbose 的 `  {} → {}` 调试行。README 输出节补充说明。
   - 环境限制：本机 NTFS 与 `\\?\` 也不允许文件名含 0x00–0x1F（`fs::write` 返回 os error 123），因此控制字符转义改由 `main` 单测 `quote_escapes_control_characters_and_single_quotes` 覆盖；集成测试 `a_single_quote_in_a_name_uses_dollar_quoted_output` 用合法单引号名验证 `$'...'` 与 `\'`；另新增 `verbose_separator_follows_the_operand_style`。`cargo test --test rm_paths --test rm_basic --test rm_interactive` 全过（26+11+13），clippy 干净。
 
-### T3.5 argv[0] 程序名 + `OsString` 操作数（F-11 / F-12） `[ ]`
+### T3.5 argv[0] 程序名 + `OsString` 操作数（F-11 / F-12） `[x]`
 
 - **优先级/预计/依赖**：P2 / 4h / T0.1 ｜ **对应报告**：F-11、F-12
 - **改法**：
@@ -979,7 +979,8 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   2. `OsString` 操作数：`Parsed::Run(Options, Vec<OsString>)`；`Mapped { path: PathBuf, flavor, original: OsString, display: String /* lossy 一次 */ }`；`paths::map(&OsStr)` 内部 `let text = operand.to_string_lossy();` 只用于判断/构造，返回 `original: operand.to_os_string()`；`refuses_dot(&map.display)`；`show()` 用 `display` 拼。`cli.rs` 解析时 `arg` 保持 `OsString`，选项判断对 `to_string_lossy` 做，操作数直接 push `arg`。
 - **验收标准**：复制/改名为 `rm.exe` 后错误前缀为 `rm:`；用 Python 构造孤立代理参数（`subprocess` 传 `b'\xff'`? Windows 上需 `CreateProcessW` 直接传宽字符，测试可用 `\\?\` 或跳过，至少单测 `map` 接受 `OsString` 保留原样）。
 - **新增测试**：`cli` 单测 `program_name` 不易测；`main` 单测 `display` 生成；`rm_paths.rs` 增加带 `'` 的路径输出（与 T3.4 一起）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`main::prog()` 取 `argv[0]` 文件茎（`OnceLock`，空则回退 `rrm`），全部错误/提示/版本前缀改为 `prog()`；`cli::parse(prog, args)` 接收程序名用于错误串（单测仍传 `rrm`），`--help` 文本保留 `rrm` 用法行。操作数改为 `OsString`：`cli::Parsed::Run(Options, Vec<OsString>)`，`paths::map<S: AsRef<OsStr>>` 保留 `Mapped.original: OsString` 与一次性 lossy `display: String`（含未配对代理单测）；`refuses_dot`/`is_relative_operand` 及显示改读取 `display`，映射失败错误用 `text.to_string_lossy()`。README 输出节补充 argv[0] 说明。
+  - 新增测试：`rm_basic.rs::error_prefix_follows_argv0`（复制二进制为 `rm.exe`，`--nope` 报 `rm: unrecognized option` + `Try 'rm --help'`）；`paths.rs::the_original_operand_is_kept_as_an_os_string`（`OsStringExt::from_wide` 含孤立代理）。`cargo test --bin rrm` 41 passed，`--test rm_basic/rm_paths/rm_guards` 27+11+13 全过，clippy 干净。
 
 ### T3.6 长选项严格解析 + 前缀缩写 + `--preserve-root=all`（F-13） `[ ]`
 

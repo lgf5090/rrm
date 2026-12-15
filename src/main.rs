@@ -10,6 +10,7 @@ mod win;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 
@@ -49,32 +50,54 @@ pub fn quote(name: &str) -> String {
     out
 }
 
+/// 程序名（argv[0] 的文件茎）：复制/改名为 `rm.exe` 后错误前缀跟着变成 `rm:`。
+pub fn prog() -> &'static str {
+    static PROG: OnceLock<String> = OnceLock::new();
+    PROG.get_or_init(program_name)
+}
+
+fn program_name() -> String {
+    std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .and_then(|path| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "rrm".to_owned())
+}
+
 fn main() -> ExitCode {
-    match cli::parse(std::env::args_os().skip(1)) {
+    match cli::parse(prog(), std::env::args_os().skip(1)) {
         Ok(cli::Parsed::Help) => {
             print!("{}", cli::HELP);
             ExitCode::SUCCESS
         }
         Ok(cli::Parsed::Version) => {
-            println!("rrm {} (rm-compatible delete for Windows)", cli::VERSION);
+            println!(
+                "{} {} (rm-compatible delete for Windows)",
+                prog(),
+                cli::VERSION
+            );
             ExitCode::SUCCESS
         }
         Ok(cli::Parsed::Run(options, operands)) => ExitCode::from(run(&options, &operands)),
         Err(message) => {
             eprintln!("{message}");
-            eprintln!("Try 'rrm --help' for more information.");
+            eprintln!("Try '{} --help' for more information.", prog());
             ExitCode::from(1)
         }
     }
 }
 
-fn run(options: &Options, operands: &[String]) -> u8 {
+fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
     if operands.is_empty() {
         if options.force {
             return 0;
         }
-        eprintln!("rrm: missing operand");
-        eprintln!("Try 'rrm --help' for more information.");
+        eprintln!("{}: missing operand", prog());
+        eprintln!("Try '{} --help' for more information.", prog());
         return 1;
     }
     win::install_cancel_handler();
@@ -89,7 +112,11 @@ fn run(options: &Options, operands: &[String]) -> u8 {
                 if options.force {
                     continue;
                 }
-                eprintln!("rrm: cannot remove {}: {why}", quote(text));
+                eprintln!(
+                    "{}: cannot remove {}: {why}",
+                    prog(),
+                    quote(&text.to_string_lossy())
+                );
                 status = 1;
             }
         }
@@ -101,10 +128,14 @@ fn run(options: &Options, operands: &[String]) -> u8 {
         for entry in mapped {
             if is_volume_root(&entry.path) {
                 eprintln!(
-                    "rrm: it is dangerous to operate recursively on {}",
-                    quote(&entry.original)
+                    "{}: it is dangerous to operate recursively on {}",
+                    prog(),
+                    quote(&entry.display)
                 );
-                eprintln!("rrm: use --no-preserve-root to override this failsafe");
+                eprintln!(
+                    "{}: use --no-preserve-root to override this failsafe",
+                    prog()
+                );
                 status = 1;
             } else {
                 kept.push(entry);
@@ -176,11 +207,17 @@ fn run(options: &Options, operands: &[String]) -> u8 {
                     .map(|entry| entry.show(failed));
                 match shown {
                     Some(path) => {
-                        eprintln!("rrm: cannot remove {}: {}", quote(&path), reason(error));
+                        eprintln!(
+                            "{}: cannot remove {}: {}",
+                            prog(),
+                            quote(&path),
+                            reason(error)
+                        );
                     }
                     None => {
                         eprintln!(
-                            "rrm: cannot remove {}: {}",
+                            "{}: cannot remove {}: {}",
+                            prog(),
                             quote(&failed.display().to_string()),
                             reason(error)
                         );
@@ -215,11 +252,11 @@ fn run(options: &Options, operands: &[String]) -> u8 {
 
 /// 这个操作数能否走多根并行引擎：真实目录、且入口护栏不会拒绝（拒绝/报错交给逐项路径）。
 fn fast_dir_root(map: &Mapped, options: &Options) -> Option<PathBuf> {
-    if refuses_dot(&map.original) {
+    if refuses_dot(&map.display) {
         return None;
     }
     let path = absolute(&map.path);
-    if is_relative_operand(&map.original) && is_cwd_or_ancestor(&path) {
+    if is_relative_operand(&map.display) && is_cwd_or_ancestor(&path) {
         return None;
     }
     if options.preserve_root && is_volume_root(&path) {
@@ -240,19 +277,21 @@ fn remove_operand(
 ) -> u8 {
     // GNU rm 按“操作数原文”拒绝 '.' / '..'：绝对化会先把它们规范化掉，
     // 必须在此之前判断；Win32 归一化还会把 `...`、`. `、`C:` 等也解析成 '.' / '..'。
-    if refuses_dot(&map.original) {
+    if refuses_dot(&map.display) {
         eprintln!(
-            "rrm: refusing to remove '.' or '..' directory: skipping {}",
-            quote(&map.original)
+            "{}: refusing to remove '.' or '..' directory: skipping {}",
+            prog(),
+            quote(&map.display)
         );
         return 1;
     }
     let path = absolute(&map.path);
     // 纵深防御：相对写法的操作数绝对化后若正好落在当前目录或其祖先上，同样拒绝。
-    if is_relative_operand(&map.original) && is_cwd_or_ancestor(&path) {
+    if is_relative_operand(&map.display) && is_cwd_or_ancestor(&path) {
         eprintln!(
-            "rrm: refusing to remove '.' or '..' directory: skipping {}",
-            quote(&map.original)
+            "{}: refusing to remove '.' or '..' directory: skipping {}",
+            prog(),
+            quote(&map.display)
         );
         return 1;
     }
@@ -266,14 +305,16 @@ fn remove_operand(
                 return 0;
             }
             eprintln!(
-                "rrm: cannot remove {}: No such file or directory",
+                "{}: cannot remove {}: No such file or directory",
+                prog(),
                 quote(&map.show(&path))
             );
             return 1;
         }
         Err(e) => {
             eprintln!(
-                "rrm: cannot remove {}: {}",
+                "{}: cannot remove {}: {}",
+                prog(),
                 quote(&map.show(&path)),
                 reason(&e)
             );
@@ -316,7 +357,8 @@ fn remove_operand(
     // 目录
     if !options.recursive && !options.dir {
         eprintln!(
-            "rrm: cannot remove {}: Is a directory",
+            "{}: cannot remove {}: Is a directory",
+            prog(),
             quote(&map.show(&path))
         );
         return 1;
@@ -332,7 +374,8 @@ fn remove_operand(
                 Ok(true) => return recycle_one(map, &path, batch, options),
                 Ok(false) => {
                     eprintln!(
-                        "rrm: cannot remove {}: Directory not empty",
+                        "{}: cannot remove {}: Directory not empty",
+                        prog(),
                         quote(&map.show(&path))
                     );
                     return 1;
@@ -391,7 +434,8 @@ fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options) -> u8 {
         let report = purge::remove_tree(path, &plan);
         for (failed, error) in &report.failed {
             eprintln!(
-                "rrm: cannot remove {}: {}",
+                "{}: cannot remove {}: {}",
+                prog(),
                 quote(&map.show(failed)),
                 reason(error)
             );
@@ -433,7 +477,11 @@ fn recycle_one(
             if win::cancel_flag().load(Ordering::Relaxed) {
                 return 130;
             }
-            eprintln!("rrm: cannot remove {}: {why}", quote(&map.show(path)));
+            eprintln!(
+                "{}: cannot remove {}: {why}",
+                prog(),
+                quote(&map.show(path))
+            );
             1
         }
     }
@@ -529,7 +577,8 @@ fn print_removed(map: &Mapped, kind: ItemKind, path: &Path) {
 
 fn report(map: &Mapped, path: &Path, error: &io::Error) {
     eprintln!(
-        "rrm: cannot remove {}: {}",
+        "{}: cannot remove {}: {}",
+        prog(),
         quote(&map.show(path)),
         reason(error)
     );
@@ -548,7 +597,7 @@ fn reason(error: &io::Error) -> String {
 
 /// 只在交互时从 stdin 读一行；EOF 视为“不”。
 fn ask(question: &str) -> bool {
-    eprint!("rrm: {question}");
+    eprint!("{}: {question}", prog());
     let _ = io::stderr().flush();
     let mut answer = String::new();
     match io::stdin().read_line(&mut answer) {

@@ -122,7 +122,7 @@ rrm: it is dangerous to operate recursively on 'C:\'
 常见的 Win32 错误会翻译成 rm 的措辞（`No such file or directory`、`Permission denied`、
 `Directory not empty`、`File name too long`），其余保留系统原文（例如“文件正被占用”）。
 输出里的名字若含控制字符或单引号，会转义成 `$'...'` 形式（如 `$'a\nb'`），避免终端注入；
-普通名字仍是 `'name'`。
+普通名字仍是 `'name'`。错误与提示前缀取 `argv[0]` 的文件名（把程序改名为 `rm.exe` 时显示 `rm:`）。
 
 ### 退出状态
 

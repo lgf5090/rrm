@@ -559,7 +559,8 @@ impl Walk<'_> {
                 if win::is_other_volume_mount(&full, child.reparse_tag, self.root_volume.as_deref())
                 {
                     eprintln!(
-                        "rrm: skipping {}, since it's on a different device",
+                        "{}: skipping {}, since it's on a different device",
+                        crate::prog(),
                         crate::quote(&win::plain(&full).to_string_lossy())
                     );
                     continue;
@@ -905,7 +906,8 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                             && win::is_other_volume_mount(&path, tag, root_volume.as_deref())
                         {
                             eprintln!(
-                                "rrm: skipping {}, since it's on a different device",
+                                "{}: skipping {}, since it's on a different device",
+                                crate::prog(),
                                 crate::quote(&win::plain(&path).to_string_lossy())
                             );
                             continue;
@@ -942,7 +944,8 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                     && win::is_other_volume_mount(&path, child.reparse_tag, root_volume.as_deref())
                 {
                     eprintln!(
-                        "rrm: skipping {}, since it's on a different device",
+                        "{}: skipping {}, since it's on a different device",
+                        crate::prog(),
                         crate::quote(&win::plain(&path).to_string_lossy())
                     );
                     continue;

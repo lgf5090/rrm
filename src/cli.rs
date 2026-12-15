@@ -91,21 +91,21 @@ fn default_threads() -> usize {
 }
 
 pub enum Parsed {
-    Run(Options, Vec<String>),
+    Run(Options, Vec<OsString>),
     Help,
     Version,
 }
 
-/// 解析参数；`Err` 里是完整的错误行（调用方补一句 “Try 'rrm --help'”）。
-pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String> {
+/// 解析参数；`Err` 里是完整的错误行（调用方补一句 “Try '<prog> --help'”）。
+pub fn parse<I: IntoIterator<Item = OsString>>(prog: &str, args: I) -> Result<Parsed, String> {
     let mut options = Options::default();
-    let mut operands: Vec<String> = Vec::new();
+    let mut operands: Vec<OsString> = Vec::new();
     let mut only_operands = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy().into_owned();
         if only_operands {
-            operands.push(text);
+            operands.push(arg);
             continue;
         }
         if text == "--" {
@@ -141,7 +141,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
                         Some("always") => Interactive::Always,
                         Some(other) => {
                             return Err(format!(
-                                "rrm: invalid argument '{other}' for '--interactive'"
+                                "{prog}: invalid argument '{other}' for '--interactive'"
                             ));
                         }
                     };
@@ -149,11 +149,11 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
                 "threads" => {
                     let value = match value {
                         Some(value) => value.to_owned(),
-                        None => next_value(&mut args, "--threads")?,
+                        None => next_value(prog, &mut args, "--threads")?,
                     };
-                    options.threads = parse_threads(&value)?;
+                    options.threads = parse_threads(prog, &value)?;
                 }
-                _ => return Err(format!("rrm: unrecognized option '--{name}'")),
+                _ => return Err(format!("{prog}: unrecognized option '--{name}'")),
             }
             continue;
         }
@@ -175,33 +175,37 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
                     'j' => {
                         let rest: String = chars.collect();
                         let value = if rest.is_empty() {
-                            next_value(&mut args, "-j")?
+                            next_value(prog, &mut args, "-j")?
                         } else {
                             rest
                         };
-                        options.threads = parse_threads(&value)?;
+                        options.threads = parse_threads(prog, &value)?;
                         break;
                     }
-                    other => return Err(format!("rrm: invalid option -- '{other}'")),
+                    other => return Err(format!("{prog}: invalid option -- '{other}'")),
                 }
             }
             continue;
         }
-        operands.push(text);
+        operands.push(arg);
     }
     Ok(Parsed::Run(options, operands))
 }
 
-fn next_value<I: Iterator<Item = OsString>>(args: &mut I, option: &str) -> Result<String, String> {
+fn next_value<I: Iterator<Item = OsString>>(
+    prog: &str,
+    args: &mut I,
+    option: &str,
+) -> Result<String, String> {
     args.next()
         .map(|value| value.to_string_lossy().into_owned())
-        .ok_or_else(|| format!("rrm: option '{option}' requires an argument"))
+        .ok_or_else(|| format!("{prog}: option '{option}' requires an argument"))
 }
 
-fn parse_threads(value: &str) -> Result<usize, String> {
+fn parse_threads(prog: &str, value: &str) -> Result<usize, String> {
     match value.parse::<usize>() {
         Ok(n) if (1..=32).contains(&n) => Ok(n),
-        _ => Err(format!("rrm: invalid thread count '{value}'")),
+        _ => Err(format!("{prog}: invalid thread count '{value}'")),
     }
 }
 
@@ -210,7 +214,7 @@ mod tests {
     use super::*;
 
     fn parse_args(args: &[&str]) -> Result<Parsed, String> {
-        parse(args.iter().map(|a| OsString::from(*a)))
+        parse("rrm", args.iter().map(|a| OsString::from(*a)))
     }
 
     fn options(args: &[&str]) -> Options {
@@ -257,6 +261,10 @@ mod tests {
         match parse_args(&["-r", "--", "-f", "--help"]).unwrap() {
             Parsed::Run(options, operands) => {
                 assert!(options.recursive && !options.force);
+                let operands: Vec<String> = operands
+                    .iter()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect();
                 assert_eq!(operands, ["-f", "--help"]);
             }
             _ => panic!("expected a run"),

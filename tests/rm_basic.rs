@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Sandbox, run, run_in};
+use common::{Sandbox, run, run_in, run_program};
 
 #[test]
 fn removes_a_file() {
@@ -359,4 +359,19 @@ fn a_multi_root_batch_mixes_relative_and_absolute_operands() {
     );
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert!(!rel.exists() && !abs.exists());
+}
+
+#[test]
+fn error_prefix_follows_argv0() {
+    let sb = Sandbox::new("argv0");
+    let renamed = sb.root.join("rm.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_rrm"), &renamed).unwrap();
+    let out = run_program(&renamed, &["--nope"], None);
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    assert!(
+        out.stderr.starts_with("rm: unrecognized option '--nope'"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("Try 'rm --help'"), "{}", out.stderr);
 }
