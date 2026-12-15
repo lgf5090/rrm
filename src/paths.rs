@@ -130,8 +130,23 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
     if text.is_empty() {
         return fail("空路径");
     }
-    // UNC、长路径、设备路径：原样交给 Win32。
+    // 正斜杠 UNC 写法 `//server/share/x`，以及 `//?/C:/x` 归一化成 `\\?\C:\x`。
+    if text.starts_with("//") && text[2..].chars().any(|c| c != '/') {
+        if let Some(rest) = text.strip_prefix("//?/") {
+            let path = PathBuf::from(format!(r"\\?\{}", rest.replace('/', "\\")));
+            return Ok(mapped_from(path, Flavor::Unc, original, text));
+        } else if text.starts_with("//./") {
+            return fail("不支持设备路径；请使用普通盘符路径或 \\\\?\\ 前缀");
+        } else {
+            let unc = format!(r"\\{}", text[2..].replace('/', "\\"));
+            return Ok(mapped_from(PathBuf::from(unc), Flavor::Unc, original, text));
+        }
+    }
+    // UNC、长路径：原样交给 Win32；`\\.\` 设备命名空间明确拒绝。
     if text.starts_with(r"\\") {
+        if text.starts_with(r"\\.\") {
+            return fail("不支持设备路径；请使用普通盘符路径或 \\\\?\\ 前缀");
+        }
         let wsl = text.to_ascii_lowercase();
         let flavor = if wsl.starts_with(r"\\wsl.localhost\") || wsl.starts_with(r"\\wsl$\") {
             Flavor::WslDistro
@@ -316,6 +331,25 @@ mod tests {
     fn a_bare_slash_is_not_a_windows_path() {
         for text in ["/", "//", "///"] {
             assert!(map(text).is_err(), "{text} 不该被映射");
+        }
+    }
+
+    #[test]
+    fn forward_slash_unc_and_verbatim_are_normalized() {
+        let unc = map("//server/share/x").unwrap();
+        assert_eq!(unc.path, PathBuf::from(r"\\server\share\x"));
+        assert_eq!(unc.flavor, Flavor::Unc);
+        let verbatim = map("//?/C:/x/y").unwrap();
+        assert_eq!(verbatim.path, PathBuf::from(r"\\?\C:\x\y"));
+        assert_eq!(verbatim.flavor, Flavor::Unc);
+    }
+
+    #[test]
+    fn device_paths_are_rejected_with_a_hint() {
+        for text in [r"\\.\C:\x", "//./C:/x", r"\\.\PhysicalDrive0"] {
+            let err = map(text).err().unwrap_or_else(|| panic!("{text} 应被拒绝"));
+            assert!(err.contains("设备路径"), "{text}: {err}");
+            assert!(err.contains("\\\\?\\"), "{text}: {err}");
         }
     }
 

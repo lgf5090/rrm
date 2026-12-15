@@ -995,7 +995,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 计划验收写 `--rec` 等价 `--recursive` 且 `--re` 歧义，但 `--recycle` 也以 `rec` 开头按纯前缀会歧义；决策 D-7：将 `rec` 作为 `--recursive` 的兼容别名（精确命中），`--re` 仍在 recursive/recycle 间报歧义。
   - 测试：`cli` 新增 `long_options_reject_arguments_they_do_not_take`、`long_options_accept_unambiguous_prefixes` 并更新 `preserve_root_is_the_default`；`main` 新增 `mount_point_detection_matches_drive_root_and_not_plain_dirs`；`rm_guards.rs` 新增 `preserve_root_all_refuses_volume_root_and_allows_normal_dirs`。`cargo test --bin rrm --test rm_guards` 44+12 全过，clippy 干净。
 
-### T3.7 `//server/share` 支持、拒绝 `\\.\`（F-14） `[ ]`
+### T3.7 `//server/share` 支持、拒绝 `\\.\`（F-14） `[x]`
 
 - **优先级/预计/依赖**：P2 / 1h / T0.1 ｜ **对应报告**：F-14
 - **改法**：
@@ -1003,7 +1003,8 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   2. `text.starts_with(r"\\.\")` → `Err("不支持设备路径；请使用普通盘符路径或 \\\\?\\ 前缀")`。
 - **验收标准**：`//server/share/x` 进入 UNC 分支（不可达共享时报系统错误而非"无法映射"）；`\\.\C:\x` 明确报错。
 - **新增测试**：`paths.rs` 单测。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`paths::map`：`//server/share/x` → `\\server\share\x`（`Flavor::Unc`）；`//?/C:/x` → `\\?\C://x`；`//./...` 与 `\\.\...` 明确报 `不支持设备路径；请使用普通盘符路径或 \\?\ 前缀`。“纯斜杠” `/`、`//`、`///` 仍走原来的“不是 Windows 路径”报错（仅当 `//` 后含非 `/` 字符才按 UNC 解析）。
+  - 新增单测：`forward_slash_unc_and_verbatim_are_normalized`、`device_paths_are_rejected_with_a_hint`。`cargo test --bin rrm` 46 passed，clippy 干净。
 
 ### T3.8 WSL 映射显式化/歧义消除（S-5） `[ ]`
 
