@@ -146,7 +146,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T0.2 基准脚本 `scripts/bench.py` | 0 | P0 | — | `[x]` | 2h | 0.5h | | 2026-12-15 | chore(scripts): 基准/探针脚本与工具链基线 | `--quick` 基线已存 bench-results/ |
 | T0.3 行为探针脚本 `scripts/probe.py` | 0 | P1 | — | `[x]` | 1h | 0.5h | | 2026-12-15 | chore(scripts): 基准/探针脚本与工具链基线 | 支持观察/`--check` 两种模式 |
 | T1.1 重写 `. / ..` 护栏（S-1） | 1 | P0 | T0.1 | `[x]` | 2h | 1h | | 2026-12-15 | fix(guard): 按 Win32 归一化规则拒绝 . / .. 的全部等价写法 | 7 种写法 + 纵深防御 |
-| T1.2 S-2 止血：限定回退条件 | 1 | P0 | T0.1 | `[ ]` | 1h | | | | | 高危 |
+| T1.2 S-2 止血：限定回退条件 | 1 | P0 | T0.1 | `[x]` | 1h | 0.5h | | 2026-12-15 | fix(purge): 仅在相对删除走不通时回退全路径（S-2 止血） | 新增 may_fallback_to_path 单测 |
 | T1.3 卷根判断改用最终路径（S-3） | 1 | P0 | T0.1 | `[ ]` | 1.5h | | | | | |
 | T1.4 Ctrl+C 全路径生效 + 退出码 130 + help（F-2） | 1 | P0 | T0.1 | `[ ]` | 1.5h | | | | | |
 | T1.5 `-d --recycle` 空目录检查（F-3） | 1 | P1 | T0.1 | `[ ]` | 0.5h | | | | | |
@@ -272,7 +272,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - `tests/rm_guards.rs`：对 7 种写法在沙盒 cwd 下跑 `rrm -r -- <op>`，断言退出 1、文案、`keep.txt` 仍在；新增 verbatim `...` 文件删除用例。
 - **进度记录**：2026-12-15 完成。`operand_ends_with_dot` 替换为 `refuses_dot`（含 verbatim 分支、盘符根放行、盘符相对拒绝），并加第二层 `is_relative_operand` + `is_cwd_or_ancestor` 纵深防御；单测 10 个断言、集成测试 `win32_normalized_dot_forms_are_refused` / `a_drive_root_is_still_handled_by_preserve_root` / `a_verbatim_triple_dot_name_is_a_real_name` 通过。`cargo test` 101 passed（26 单测 + 75 集成），`cargo clippy` 干净。
 
-### T1.2 S-2 止血：限定全路径回退条件 `[ ]`
+### T1.2 S-2 止血：限定全路径回退条件 `[x]`
 
 - **优先级/预计/依赖**：P0 / 1h / T0.1 ｜ **对应报告**：S-2（止血部分）
 - **涉及位置**：`src/purge.rs:439-449`（并行 `remove`）、`src/purge.rs:632-642`（顺序 `remove_tree_seq`）
@@ -298,7 +298,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **边界与坑**：只读文件在 T2.4 之前仍会得到 `PermissionDenied` → 正常回退；T2.4 之后只剩 ACL 拒绝/旧文件系统回退。`NotFound` 现在返回 Err，并行 `match` 的 `NotFound => {}` 分支照旧忽略；顺序路径按 F-10 的约定处理（见 T2.1）。
 - **验收标准**：现有 97 测试全绿；`tests/rm_engine.rs` 锁定文件用例仍通过。
 - **新增测试**：单测 `may_fallback_to_path`（PermissionDenied→true，raw 50/87→true，NotFound/32→false）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。新增 `may_fallback_to_path`（PermissionDenied / raw 50 / raw 87），并行 `remove()` 与顺序 `remove_tree_seq` 的 `.or_else` 均改为仅在满足条件时回退全路径；新增单测 `only_relative_path_failures_fall_back_to_full_path_delete`。`cargo test` 102 passed，clippy 干净。
 
 ### T1.3 卷根判断改用最终路径（S-3） `[ ]`
 

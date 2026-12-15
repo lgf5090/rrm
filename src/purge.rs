@@ -125,6 +125,15 @@ fn remove_writable(path: &Path, remove: fn(&Path) -> io::Result<()>) -> io::Resu
     }
 }
 
+/// 相对删除失败后，只有"这条相对路径本身走不通"才允许回退到全路径删除：
+/// 权限/只读（PermissionDenied）或文件系统不支持相对打开（ERROR_NOT_SUPPORTED /
+/// ERROR_INVALID_PARAMETER）。NotFound、共享冲突等直接上报，避免目录被换成
+/// junction 时由全路径回退跟随重解析点（S-2 止血）。
+fn may_fallback_to_path(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::PermissionDenied)
+        || matches!(error.raw_os_error(), Some(50 | 87))
+}
+
 // ---------------------------------------------------------------------------
 // 进度
 // ---------------------------------------------------------------------------
@@ -440,11 +449,15 @@ impl Walk<'_> {
                 }
                 Kind::Dir => continue,
                 Kind::File => match &handle {
-                    // 删失败就按完整路径再来一次：只读文件（PermissionDenied）要清属性，
-                    // 少数文件系统不支持相对打开时也能照旧删掉。成功路径上不会走到这里。
-                    Some(handle) => handle
-                        .remove_file(&child.name)
-                        .or_else(|_| remove_writable(&dir.join(&child.name), unlink_file)),
+                    // 删失败只在"相对删除本身走不通"时才按完整路径再来一次：只读文件
+                    // （PermissionDenied）要清属性，少数文件系统不支持相对打开时也能照旧删掉。
+                    Some(handle) => handle.remove_file(&child.name).or_else(|e| {
+                        if may_fallback_to_path(&e) {
+                            remove_writable(&dir.join(&child.name), unlink_file)
+                        } else {
+                            Err(e)
+                        }
+                    }),
                     None => remove_writable(&dir.join(&child.name), unlink_file),
                 },
             };
@@ -633,9 +646,16 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                     Some(handle) => handle.remove_file(&child.name),
                     None => fs::remove_file(&path),
                 };
-                // 删失败就按完整路径再来一次：只读项（未加 -f 时 Sink 已经问过）清属性后再删，
-                // 少数不支持相对打开的文件系统也照旧能删。
-                let result = quick.or_else(|_| delete_file(&path));
+                // 删失败只在"相对删除本身走不通"时才按完整路径再来一次：只读项
+                // （未加 -f 时 Sink 已经问过）清属性后再删，少数不支持相对打开的文件系统
+                // 也照旧能删；NotFound/共享冲突直接上报，不回退跟随重解析点。
+                let result = quick.or_else(|e| {
+                    if may_fallback_to_path(&e) {
+                        delete_file(&path)
+                    } else {
+                        Err(e)
+                    }
+                });
                 match result {
                     Ok(()) => sink.removed(ItemKind::File, &path),
                     Err(e) => sink.failed(&path, &e),
@@ -767,6 +787,22 @@ mod tests {
         assert_eq!(window(&mut timing, 1, 1000.0, Duration::from_millis(10)), 2);
         assert_eq!(window(&mut timing, 2, 900.0, Duration::from_millis(11)), 2);
         assert_eq!(window(&mut timing, 2, 900.0, Duration::from_millis(11)), 1);
+    }
+
+    #[test]
+    fn only_relative_path_failures_fall_back_to_full_path_delete() {
+        let denied = io::Error::from_raw_os_error(5);
+        let not_supported = io::Error::from_raw_os_error(50);
+        let invalid_parameter = io::Error::from_raw_os_error(87);
+        assert!(may_fallback_to_path(&denied));
+        assert!(may_fallback_to_path(&not_supported));
+        assert!(may_fallback_to_path(&invalid_parameter));
+        let not_found = io::Error::from_raw_os_error(2);
+        let sharing = io::Error::from_raw_os_error(32);
+        let not_empty = io::Error::from_raw_os_error(145);
+        assert!(!may_fallback_to_path(&not_found));
+        assert!(!may_fallback_to_path(&sharing));
+        assert!(!may_fallback_to_path(&not_empty));
     }
 
     #[test]
