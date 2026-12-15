@@ -87,8 +87,10 @@
   - `bench.py`：任一退出码非 0 立即抛错；默认 trials=3；输出 `median/min/MAD/runs_ms/codes` 与子进程 CPU 中位（`OpenProcess`+`GetProcessTimes`）；新增 `dirs` 语料（quick 1,000 目录×2，完整 4,000×2）与 `cmd rd` 基线；`-j 8` 换 `-j 4`；JSON 记录 git HEAD、exe SHA-256、平台/CPU/UTC；保留 `--baseline`。
   - 未做（记录为 T4.8）：`--baseline` 二进制的真正 A/B 交替、node_modules 深层/大量操作数/`--recycle` 语料、系统忙碌率/Defender 状态采集、`RRM_STATS` 运行时计数器。
   - 验证：`python -m py_compile scripts/bench.py`、`--help`、`run_once` 冒烟（CPU 时间可读）；未在本机重跑整套基准（耗时长）。
-- [ ] **T3.4 ENG-2/3/4 测试、文档、CI 收尾**：
-  - 补齐本轮新增测试；README 漂移修正（MSRV、回收站描述、二进制大小、ping）；CI MSRV/`--locked`/probe；`cargo fmt --check`。
+- [x] **T3.4 ENG-2/3/4 测试、文档、CI 收尾**：
+  - README：MSRV 1.88+、二进制约 470 KB、回收站目录需只读枚举、错误文案/Unicode 转义说明、`--one-file-system` 与尾斜杠链接差异、裸 `/` 保护、命名/别名应答说明；`cli` 帮助 `--recycle` 标注目录需统计大小；`purge.rs` 模块注释去掉旧 `FindFirstFileExW`。
+  - CI：`cargo test --locked`、`cargo build --release --locked` + `scripts/probe.py --check`；新增 MSRV 1.88.0 job。
+  - 验证：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 干净；全量 `cargo test` **167 passed**（55+28+23+8+13+18+7+14+1）；`cargo build --release --locked` 成功；`python scripts/probe.py --check` 全部 OK。
 
 ### 阶段 P3：条件性/低优先（视风险与时间，不做则记录理由）
 

@@ -9,5 +9,13 @@ jobs:
         with: { components: clippy, rustfmt }
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo test --release
+      - run: cargo test --locked
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: python scripts/probe.py --check
+  msrv:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: cargo test --locked

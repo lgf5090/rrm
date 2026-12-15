@@ -4,7 +4,7 @@
 [Arke](https://github.com/Koimsurai/Arke)（AGPL-3.0-only），另外提供“移入回收站”的快路径。
 
 单文件、无第三方依赖、离线可编译；`.cargo/config.toml` 启用 `+crt-static` 静态链接 C 运行时，
-不依赖 VC++ 运行库（`VCRUNTIME140.dll`）。当前版本约 430 KB。
+不依赖 VC++ 运行库（`VCRUNTIME140.dll`）。当前版本约 470 KB。
 
 ## 为什么快
 
@@ -15,12 +15,12 @@
   （被文件系统/实时杀软串行化了）自动退回。
 - **回收站**：Windows 的回收站本质上是同一卷上的一次改名
   （`X:\dir\f` → `X:\$Recycle.Bin\<SID>\$R<随机><扩展名>` + 一条 `$I` 记录），
-  这条路径**不打开任何文件**，代价与子树规模基本无关；而资源管理器的 `IFileOperation`
-  会逐文件过引擎并被杀软逐个扫描。
+  这条路径**不逐个打开文件**；单个文件是 O(1) 改名，目录则需先做一次只读全量枚举来统计
+  `$I` 里的大小（耗时随条目数增长，但仍比 `IFileOperation` 逐文件过引擎/杀软快得多）。
 
 ## 构建与安装
 
-需要 Rust（edition 2024，1.85+）。
+需要 Rust（edition 2024，1.88+）。
 
 ```bash
 cargo build --release
@@ -123,8 +123,10 @@ rrm: it is dangerous to operate recursively on 'C:\'
 ```
 
 常见的 Win32 错误会翻译成 rm 的措辞（`No such file or directory`、`Permission denied`、
-`Directory not empty`、`File name too long`），其余保留系统原文（例如“文件正被占用”）。
-输出里的名字若含控制字符或单引号，会转义成 `$'...'` 形式（如 `$'a\nb'`），避免终端注入；
+`Device or resource busy`、`Directory not empty`、`File name too long`、`Not a directory` 等），
+其余保留系统原文并去掉 Rust 的 `(os error N)` 后缀。
+输出里的名字若含控制字符、单引号或 Unicode 格式字符（bidi 覆盖/隔离、零宽、行分隔符等），
+会转义成 `$'...'` 形式（如 `$'a\nb'`、`$'a\xe2\x80\xaeb'`），避免终端注入/欺骗；
 普通名字仍是 `'name'`。错误与提示前缀取 `argv[0]` 的文件名（把程序改名为 `rm.exe` 时显示 `rm:`）。
 
 ### 退出状态
