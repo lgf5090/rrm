@@ -116,11 +116,8 @@ impl Batch {
                 ));
             }
         }
-        let Some(item) = place(&verbatim, &drive.bin, size, &absolute, self.verbose) else {
+        if place(&verbatim, &drive.bin, size, &absolute, self.verbose).is_none() {
             return Err("改名到回收站失败（文件可能正被占用）".to_owned());
-        };
-        if self.verbose {
-            eprintln!("  {} → {}", absolute.display(), item.display());
         }
         self.moved.push((absolute, is_dir));
         self.files += files;

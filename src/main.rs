@@ -17,6 +17,38 @@ use cli::{Interactive, Options};
 use paths::Mapped;
 use purge::{ItemKind, Sink};
 
+/// 把名字包成 shell 安全的形式：普通名字 `'name'`；含控制字符或单引号时用 `$'...'`
+/// （`\n` `\r` `\t` `\\` `\'`，其余控制字符按 UTF-8 字节写成 `\xNN`）。
+pub fn quote(name: &str) -> String {
+    if !name.chars().any(|c| c.is_control() || c == '\'') {
+        return format!("'{name}'");
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(name.len() + 8);
+    out.push_str("$'");
+    for c in name.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            c if c.is_control() => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).as_bytes() {
+                    out.push('\\');
+                    out.push('x');
+                    out.push(char::from(HEX[usize::from(b >> 4)]));
+                    out.push(char::from(HEX[usize::from(b & 0x0F)]));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 fn main() -> ExitCode {
     match cli::parse(std::env::args_os().skip(1)) {
         Ok(cli::Parsed::Help) => {
@@ -57,7 +89,7 @@ fn run(options: &Options, operands: &[String]) -> u8 {
                 if options.force {
                     continue;
                 }
-                eprintln!("rrm: cannot remove '{text}': {why}");
+                eprintln!("rrm: cannot remove {}: {why}", quote(text));
                 status = 1;
             }
         }
@@ -69,8 +101,8 @@ fn run(options: &Options, operands: &[String]) -> u8 {
         for entry in mapped {
             if is_volume_root(&entry.path) {
                 eprintln!(
-                    "rrm: it is dangerous to operate recursively on '{}'",
-                    entry.original
+                    "rrm: it is dangerous to operate recursively on {}",
+                    quote(&entry.original)
                 );
                 eprintln!("rrm: use --no-preserve-root to override this failsafe");
                 status = 1;
@@ -144,12 +176,12 @@ fn run(options: &Options, operands: &[String]) -> u8 {
                     .map(|entry| entry.show(failed));
                 match shown {
                     Some(path) => {
-                        eprintln!("rrm: cannot remove '{path}': {}", reason(error));
+                        eprintln!("rrm: cannot remove {}: {}", quote(&path), reason(error));
                     }
                     None => {
                         eprintln!(
-                            "rrm: cannot remove '{}': {}",
-                            failed.display(),
+                            "rrm: cannot remove {}: {}",
+                            quote(&failed.display().to_string()),
                             reason(error)
                         );
                     }
@@ -210,8 +242,8 @@ fn remove_operand(
     // 必须在此之前判断；Win32 归一化还会把 `...`、`. `、`C:` 等也解析成 '.' / '..'。
     if refuses_dot(&map.original) {
         eprintln!(
-            "rrm: refusing to remove '.' or '..' directory: skipping '{}'",
-            map.original
+            "rrm: refusing to remove '.' or '..' directory: skipping {}",
+            quote(&map.original)
         );
         return 1;
     }
@@ -219,8 +251,8 @@ fn remove_operand(
     // 纵深防御：相对写法的操作数绝对化后若正好落在当前目录或其祖先上，同样拒绝。
     if is_relative_operand(&map.original) && is_cwd_or_ancestor(&path) {
         eprintln!(
-            "rrm: refusing to remove '.' or '..' directory: skipping '{}'",
-            map.original
+            "rrm: refusing to remove '.' or '..' directory: skipping {}",
+            quote(&map.original)
         );
         return 1;
     }
@@ -234,13 +266,17 @@ fn remove_operand(
                 return 0;
             }
             eprintln!(
-                "rrm: cannot remove '{}': No such file or directory",
-                map.show(&path)
+                "rrm: cannot remove {}: No such file or directory",
+                quote(&map.show(&path))
             );
             return 1;
         }
         Err(e) => {
-            eprintln!("rrm: cannot remove '{}': {}", map.show(&path), reason(&e));
+            eprintln!(
+                "rrm: cannot remove {}: {}",
+                quote(&map.show(&path)),
+                reason(&e)
+            );
             return 1;
         }
     };
@@ -280,8 +316,8 @@ fn remove_operand(
     // 目录
     if !options.recursive && !options.dir {
         eprintln!(
-            "rrm: cannot remove '{}': Is a directory",
-            map.show(&path)
+            "rrm: cannot remove {}: Is a directory",
+            quote(&map.show(&path))
         );
         return 1;
     }
@@ -295,7 +331,10 @@ fn remove_operand(
             match dir_is_empty(&native) {
                 Ok(true) => return recycle_one(map, &path, batch, options),
                 Ok(false) => {
-                    eprintln!("rrm: cannot remove '{}': Directory not empty", map.show(&path));
+                    eprintln!(
+                        "rrm: cannot remove {}: Directory not empty",
+                        quote(&map.show(&path))
+                    );
                     return 1;
                 }
                 Err(e) => {
@@ -326,7 +365,10 @@ fn remove_operand(
         return recycle_one(map, &path, batch, options);
     }
     if options.interactive == Interactive::Always
-        && !ask(&format!("descend into directory '{}'? ", map.show(&path)))
+        && !ask(&format!(
+            "descend into directory {}? ",
+            quote(&map.show(&path))
+        ))
     {
         return 0;
     }
@@ -349,8 +391,8 @@ fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options) -> u8 {
         let report = purge::remove_tree(path, &plan);
         for (failed, error) in &report.failed {
             eprintln!(
-                "rrm: cannot remove '{}': {}",
-                map.show(failed),
+                "rrm: cannot remove {}: {}",
+                quote(&map.show(failed)),
                 reason(error)
             );
         }
@@ -383,7 +425,7 @@ fn recycle_one(
     match batch.recycle(path) {
         Ok(_) => {
             if options.verbose {
-                println!("recycled '{}'", map.show(path));
+                println!("recycled {}", quote(&map.show(path)));
             }
             0
         }
@@ -391,7 +433,7 @@ fn recycle_one(
             if win::cancel_flag().load(Ordering::Relaxed) {
                 return 130;
             }
-            eprintln!("rrm: cannot remove '{}': {why}", map.show(path));
+            eprintln!("rrm: cannot remove {}: {why}", quote(&map.show(path)));
             1
         }
     }
@@ -410,8 +452,8 @@ impl Sink for Reporter<'_> {
     fn descend(&mut self, path: &Path) -> bool {
         self.options.interactive != Interactive::Always
             || ask(&format!(
-                "descend into directory '{}'? ",
-                self.map.show(&win::plain(path))
+                "descend into directory {}? ",
+                quote(&self.map.show(&win::plain(path)))
             ))
     }
 
@@ -459,7 +501,10 @@ fn allow(map: &Mapped, kind: ItemKind, path: &Path, attrs: u32, options: &Option
         !options.force && kind != ItemKind::Dir && attrs & win::ATTR_READONLY != 0;
     if options.interactive == Interactive::Always || (write_protected && stdin_is_terminal()) {
         let prefix = if write_protected { "write-protected " } else { "" };
-        return ask(&format!("remove {prefix}{what} '{}'? ", map.show(path)));
+        return ask(&format!(
+            "remove {prefix}{what} {}? ",
+            quote(&map.show(path))
+        ));
     }
     true
 }
@@ -472,9 +517,9 @@ fn stdin_is_terminal() -> bool {
 
 fn write_removed<W: io::Write>(out: &mut W, map: &Mapped, kind: ItemKind, path: &Path) {
     let _ = if kind == ItemKind::Dir {
-        writeln!(out, "removed directory '{}'", map.show(path))
+        writeln!(out, "removed directory {}", quote(&map.show(path)))
     } else {
-        writeln!(out, "removed '{}'", map.show(path))
+        writeln!(out, "removed {}", quote(&map.show(path)))
     };
 }
 
@@ -484,8 +529,8 @@ fn print_removed(map: &Mapped, kind: ItemKind, path: &Path) {
 
 fn report(map: &Mapped, path: &Path, error: &io::Error) {
     eprintln!(
-        "rrm: cannot remove '{}': {}",
-        map.show(path),
+        "rrm: cannot remove {}: {}",
+        quote(&map.show(path)),
         reason(error)
     );
 }
@@ -641,6 +686,15 @@ mod tests {
         assert!(is_volume_root(&root), "{}", root.display());
         let sub = PathBuf::from(format!(r"\\?\GLOBALROOT{device}\Windows"));
         assert!(!is_volume_root(&sub), "{}", sub.display());
+    }
+
+    #[test]
+    fn quote_escapes_control_characters_and_single_quotes() {
+        assert_eq!(quote("a.txt"), "'a.txt'");
+        assert_eq!(quote("a b"), "'a b'");
+        assert_eq!(quote("a\nb\x1b"), "$'a\\nb\\x1b'");
+        assert_eq!(quote("it's"), "$'it\\'s'");
+        assert_eq!(quote("a\\b"), "'a\\b'");
     }
 
     #[test]

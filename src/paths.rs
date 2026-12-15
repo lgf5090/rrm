@@ -48,9 +48,14 @@ impl Mapped {
             Ok(rest) if rest.as_os_str().is_empty() => self.original.clone(),
             Ok(rest) => {
                 let mut out = self.original.trim_end_matches(['/', '\\']).to_owned();
-                let sep = match self.flavor {
-                    Flavor::Windows | Flavor::Unc => '\\',
-                    _ => '/',
+                // 按操作数原文的风格选分隔符：`build/` 继续用 `/`，`C://dir` 用 `\`。
+                let sep = if self.original.contains('/') && !self.original.contains('\\') {
+                    '/'
+                } else {
+                    match self.flavor {
+                        Flavor::Windows | Flavor::Unc => '\\',
+                        _ => '/',
+                    }
                 };
                 for part in rest.components() {
                     if let Component::Normal(name) = part {

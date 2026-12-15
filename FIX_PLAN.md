@@ -950,7 +950,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 差分探针实测 Git rm：空文件 `-i` → `remove regular empty file`；只读文件 `-i` → `remove write-protected regular file`，按此对齐。
   - 新增测试：`i_empty_file_says_regular_empty_file`、`i_read_only_file_is_called_write_protected`；`rm_diff_gitbash.rs` 新增 `an_empty_file_with_interactive` 并扩展 `category()` 的 `remove regular empty file`。`cargo test --test rm_interactive --test rm_diff_gitbash` 全过（20 + 11），clippy 干净。
 
-### T3.4 输出分隔符 + quotearg 转义（F-9 / S-6） `[ ]`
+### T3.4 输出分隔符 + quotearg 转义（F-9 / S-6） `[x]`
 
 - **优先级/预计/依赖**：P1 / 3h / T0.1 ｜ **对应报告**：F-9、S-6
 - **涉及位置**：`src/paths.rs:43-63`、`src/main.rs:313-319,330-344`、`src/recycle.rs:119-121`、`src/main.rs:260-263`
@@ -960,7 +960,8 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   3. 删除 `recycle.rs:119-121` 的 `  {} → {}` stderr 行（或仅在环境变量 `RRM_DEBUG` 下输出）。
 - **验收标准**：`rrm -rv build/` 输出 `removed 'build/obj/x.o'`（与 Git rm 同形）；含换行/ESC 的文件名输出为 `$'...'` 且终端无原始控制符；普通文件名输出不变（现有测试全过）。
 - **新增测试**：`rm_paths.rs`：用 `\\?\` 创建含 `\n`/`\x1b` 的文件名，`rrm -v` 输出断言含 `$'` 且不含原始 ESC；`-rv build/` 分隔符断言。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`Mapped::show` 分隔符改为：原文含 `/` 不含 `\` 时用 `/`，否则按 flavor（Windows/Unc `\`，Msys/Wsl `/`）——`-rv build/` 输出 `removed 'build/obj/x.o'`；`main::quote(name)` 普通名 `'name'`，含控制字符（`char::is_control()`）/单引号时用 `$'...'`，转义 `\n \r \t \\ \'`，其余控制字符按 UTF-8 字节 `\xNN`；所有 `removed`/`cannot remove`/询问/`recycled`/`skipping`/拒绝 `.` 的输出统一走 `quote()`；`recycle.rs` 删除 verbose 的 `  {} → {}` 调试行。README 输出节补充说明。
+  - 环境限制：本机 NTFS 与 `\\?\` 也不允许文件名含 0x00–0x1F（`fs::write` 返回 os error 123），因此控制字符转义改由 `main` 单测 `quote_escapes_control_characters_and_single_quotes` 覆盖；集成测试 `a_single_quote_in_a_name_uses_dollar_quoted_output` 用合法单引号名验证 `$'...'` 与 `\'`；另新增 `verbose_separator_follows_the_operand_style`。`cargo test --test rm_paths --test rm_basic --test rm_interactive` 全过（26+11+13），clippy 干净。
 
 ### T3.5 argv[0] 程序名 + `OsString` 操作数（F-11 / F-12） `[ ]`
 

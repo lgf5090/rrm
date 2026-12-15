@@ -148,3 +148,35 @@ fn verbatim_paths_pass_through() {
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert!(!file.exists());
 }
+
+#[test]
+fn verbose_separator_follows_the_operand_style() {
+    let sb = Sandbox::new("slash-style");
+    sb.file("build/obj/x.o", "x");
+    let out = run_in(Some(&sb.root), &["-rv", "build/"], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(
+        out.stdout_has("removed 'build/obj/x.o'"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout_has("removed directory 'build/obj'"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn a_single_quote_in_a_name_uses_dollar_quoted_output() {
+    // NTFS 不允许文件名含 0x00–0x1F 控制字符（\?\ 也不行）；控制字符的转义由
+    // main 的单测 quote_escapes_control_characters_and_single_quotes 覆盖，
+    // 这里用合法的单引号名字验证真实输出的 $'...' 形式。
+    let sb = Sandbox::new("quote-name");
+    let file = sb.file("it's.txt", "x");
+    let out = run(&["-v", file.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("$'"), "{}", out.stdout);
+    assert!(out.stdout.contains("\\'"), "{}", out.stdout);
+    assert!(!file.exists());
+}
