@@ -90,8 +90,8 @@ impl Batch {
             None => return Err("内部错误".to_owned()),
         };
         let verbatim = win::verbatim(&absolute).map_err(|e| e.to_string())?;
-        let attrs = win::attributes(&verbatim).map_err(|e| e.to_string())?;
-        if attrs & win::ATTR_REPARSE != 0 {
+        let (attrs, tag) = win::attribute_tag(&verbatim).map_err(|e| e.to_string())?;
+        if win::is_link_tag(attrs, tag) || win::is_cloud_tag(tag) {
             return Err("链接或云占位符，交给资源管理器".to_owned());
         }
         let is_dir = win::is_dir(attrs);

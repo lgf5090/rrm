@@ -194,8 +194,8 @@ fn fast_dir_root(map: &Mapped, options: &Options) -> Option<PathBuf> {
         return None;
     }
     let native = win::verbatim_absolute(&path);
-    let attrs = win::attributes(&native).ok()?;
-    if ItemKind::of(attrs) != ItemKind::Dir {
+    let (attrs, tag) = win::attribute_tag(&native).ok()?;
+    if ItemKind::of(attrs, tag) != ItemKind::Dir {
         return None;
     }
     Some(path)
@@ -227,8 +227,8 @@ fn remove_operand(
     // 所有文件系统操作都走 `\\?\`：超过 MAX_PATH、行尾点/空格这类名字才操作得了；
     // 显示与写进 `$I` 的仍然是普通路径。
     let native = win::verbatim_absolute(&path);
-    let attrs = match win::attributes(&native) {
-        Ok(attrs) => attrs,
+    let (attrs, tag) = match win::attribute_tag(&native) {
+        Ok(pair) => pair,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if options.force {
                 return 0;
@@ -244,7 +244,7 @@ fn remove_operand(
             return 1;
         }
     };
-    let kind = ItemKind::of(attrs);
+    let kind = ItemKind::of(attrs, tag);
 
     if kind != ItemKind::Dir {
         if !allow(map, kind, &path, attrs, options) {

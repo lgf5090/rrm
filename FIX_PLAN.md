@@ -891,7 +891,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 
 ## 7. 阶段 3 任务卡（对齐细节、回收站与测试）
 
-### T3.1 重解析点按 tag 判定（F-4 / R-6） `[ ]`
+### T3.1 重解析点按 tag 判定（F-4 / R-6） `[x]`
 
 - **优先级/预计/依赖**：P1 / 2h / T2.7 或独立（T2.7 前可先用 `FindData.reserved0`）｜ **对应报告**：F-4
 - **涉及位置**：`src/win.rs:351-359`（`list`）、`win.rs:491-500`（`attributes` 旁新增 `attribute_tag`）、`src/purge.rs:44-52`（`ItemKind::of`）、`src/main.rs:121-138`、`src/recycle.rs:94-106`
@@ -902,7 +902,8 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **边界与坑**：OneDrive 目录/文件、ProjFS 目录（`IO_REPARSE_TAG_PROJFS`）、WOF 文件都**不再**被当链接；真正 symlink/junction 仍按链接只删链接；`--recycle` 对云占位符保持拒绝。若 `NtQueryDirectoryFile` 的 `ea_size` 与预期不符，以 `is_name_surrogate()` 复核兜底。
 - **验收标准**：单测 `is_link_tag` 对 0xA0000003/0xA000000C/0x9000001A/0x9000001C/0x80000017 判定正确；WOF 文件 `-i` 询问措辞为 regular file；junction 用例全过。
 - **新增测试**：`win.rs`/`purge.rs` 纯函数单测；`rm_links.rs` 保持 junction 用例；若环境有 OneDrive 目录可手工验证（写入进度记录）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`win` 新增 `is_cloud_tag`（高 16 位 0x9000）、`attribute_tag(path)`（`CreateFileW(0, 全共享, OPEN_EXISTING, BACKUP_SEMANTICS|OPEN_REPARSE_POINT)` + `GetFileInformationByHandleEx(9)`，非重解析 tag=0）；`purge::ItemKind::of(attrs, tag)` 仅在 `is_link_tag` 时为 Link，WOF/OneDrive/ProjFS 保持 File/Dir；`main::remove_operand`/`fast_dir_root` 改用 `attribute_tag`；`recycle` 拒绝 name-surrogate 链接与云占位符（WOF 放行）。`win::list` 在 T2.7 已用 `ea_size` 的 name-surrogate 位。
+  - 单测：`link_tags_are_recognized_by_the_name_surrogate_bit` 补充 tag=0；新增 `cloud_tags_are_recognized`、`attribute_tag_of_a_plain_file_reports_no_reparse_tag`、`non_surrogate_reparse_points_keep_their_file_or_dir_kind`。本机无 OneDrive/ReFS 卷，云占位符/OneDrive 手工验证未做；junction 用例全过。`cargo test` 128 passed，clippy 干净。
 
 ### T3.2 `--one-file-system` 语义与提示（F-7） `[ ]`
 

@@ -39,8 +39,9 @@ pub enum ItemKind {
 }
 
 impl ItemKind {
-    pub fn of(attrs: u32) -> Self {
-        if attrs & win::ATTR_REPARSE != 0 {
+    /// 只有 name-surrogate 重解析点才算链接；OneDrive/WOF/ProjFS 照常当文件或目录。
+    pub fn of(attrs: u32, tag: u32) -> Self {
+        if win::is_link_tag(attrs, tag) {
             Self::Link
         } else if attrs & win::ATTR_DIRECTORY != 0 {
             Self::Dir
@@ -1136,6 +1137,18 @@ mod tests {
         assert!(!may_fallback_to_path(&not_found));
         assert!(!may_fallback_to_path(&sharing));
         assert!(!may_fallback_to_path(&not_empty));
+    }
+
+    #[test]
+    fn non_surrogate_reparse_points_keep_their_file_or_dir_kind() {
+        use win::{ATTR_DIRECTORY, ATTR_REPARSE};
+        assert_eq!(ItemKind::of(ATTR_REPARSE, 0x8000_0017), ItemKind::File); // WOF 文件
+        assert_eq!(ItemKind::of(ATTR_REPARSE, 0x9000_001A), ItemKind::File); // 云占位符
+        assert_eq!(
+            ItemKind::of(ATTR_REPARSE | ATTR_DIRECTORY, 0x9000_001C),
+            ItemKind::Dir
+        );
+        assert_eq!(ItemKind::of(ATTR_REPARSE, 0xA000_000C), ItemKind::Link);
     }
 
     #[test]

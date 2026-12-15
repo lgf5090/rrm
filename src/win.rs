@@ -476,6 +476,49 @@ pub fn is_link_tag(attrs: u32, tag: u32) -> bool {
     attrs & ATTR_REPARSE != 0 && tag & IO_REPARSE_TAG_NAME_SURROGATE != 0
 }
 
+/// OneDrive 等云占位符重解析 tag 家族（`IO_REPARSE_TAG_CLOUD*`，高 16 位 0x9000）。
+pub fn is_cloud_tag(tag: u32) -> bool {
+    (tag & 0xFFFF_0000) == 0x9000_0000
+}
+
+/// 一次拿到条目的属性与重解析 tag（不跟随链接）。非重解析点 tag 为 0。
+pub fn attribute_tag(path: &Path) -> io::Result<(u32, u32)> {
+    let name = wide(path);
+    // SAFETY: name 以 0 结尾。只要属性 + 重解析 tag，不需要读写数据。
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID {
+        return Err(io::Error::last_os_error());
+    }
+    let mut info = [0u32; 2];
+    // SAFETY: handle 有效且在本函数内关闭；info 可写，长度 8 == FILE_ATTRIBUTE_TAG_INFO。
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FILE_ATTRIBUTE_TAG_INFO_CLASS,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<[u32; 2]>() as u32,
+        )
+    };
+    // SAFETY: handle 由本函数打开，只关闭一次。
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let attrs = info[0];
+    let tag = if attrs & ATTR_REPARSE != 0 { info[1] } else { 0 };
+    Ok((attrs, tag))
+}
+
 /// 一个打开的目录句柄，用来按名字删它里面的条目、列它、打开子目录。关闭时自动 `CloseHandle`。
 pub struct Dir(isize);
 
@@ -1306,6 +1349,29 @@ mod tests {
         assert!(!is_link_tag(ATTR_REPARSE, 0x9000_001C)); // CLOUD*
         assert!(!is_link_tag(ATTR_REPARSE, 0x8000_0017)); // WOF
         assert!(!is_link_tag(0, 0xA000_0003));
+        assert!(!is_link_tag(ATTR_REPARSE, 0)); // 普通重解析点 tag 0
+    }
+
+    #[test]
+    fn cloud_tags_are_recognized() {
+        assert!(is_cloud_tag(0x9000_001A));
+        assert!(is_cloud_tag(0x9000_101A));
+        assert!(is_cloud_tag(0x9000_F01A));
+        assert!(!is_cloud_tag(0x8000_0017)); // WOF
+        assert!(!is_cloud_tag(0xA000_0003)); // MOUNT_POINT
+        assert!(!is_cloud_tag(0));
+    }
+
+    #[test]
+    fn attribute_tag_of_a_plain_file_reports_no_reparse_tag() {
+        let file = std::env::temp_dir().join(format!("rrm-win-tag-{}.txt", std::process::id()));
+        fs::write(&file, b"x").unwrap();
+        let result = attribute_tag(&file);
+        let _ = fs::remove_file(&file);
+        let (attrs, tag) = result.expect("attribute_tag");
+        assert_eq!(tag, 0, "plain file must have tag 0");
+        assert!(!is_link_tag(attrs, tag));
+        assert!(!is_cloud_tag(tag));
     }
 
     #[test]
