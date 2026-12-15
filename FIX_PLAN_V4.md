@@ -75,8 +75,11 @@
 
 ### 阶段 P2：慢路径与回收站
 
-- [ ] **T3.1 PF-5 `-v`/TTY 慢路径（阶段性）**：
-  - 顺序输出减少逐条 `win::plain` 分配；评估并实现 TTY 只读交接或并行 `-v`（视实现风险选择，至少让无只读项的 TTY `-r` 不再整棵串行或文档明确）。
+- [x] **T3.1 PF-5 `-v`/TTY 慢路径（阶段性）**：
+  - 实现并行 `-v`：`Plan.verbose` 开启后并行引擎记录每个成功删除的条目（普通文件按分片批量记入，链接/目录各自记入），`Report.verbose` 汇总后由 `main` 统一用 `map.show`/`write_removed` 输出；`remove_dir_tree` 的 fast 条件不再排除 `-v`（仍需无需询问：非交互，或 `-f`，或 stdin 非 TTY）。
+  - 输出行为：行集合正确、顺序为完成顺序（不保证 GNU DFS 顺序），已写入 README；原顺序 `-v` 仍用于 TTY 无 `-f` 的只读询问路径。
+  - 未做（记录为 T4.9）：TTY 无 `-f` 的只读交接（先并行、遇只读再交回顺序询问）；顺序路径逐条显示分配的进一步优化。未重跑整套基准。
+  - 验证：`rm_basic` 28、`rm_paths` 14、`rm_diff_gitbash` 23、`--bin rrm` 55 passed；clippy 干净。
 - [x] **T3.2 PF-6 + FN-5 `tree_size` 只读/栈式/复用缓冲（+并行如可行）**：
   - 新增 `Dir::open_child_dir_readonly`（`FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE`，无 DELETE，不带备份意图）。
   - `tree_size` 改成栈存 `(Arc<父目录>, Option<子目录名>)`，弹出时才只读打开子目录；句柄数随深度/在途父目录受控；复用 `Dir::list` 线程本地缓冲。
@@ -102,6 +105,7 @@
 - [ ] **T4.6 FN-9 其余文案**：路径映射/回收站中文错误统一英文 rm 风格（可选 `RRM_LANG=zh`）；多根批次错误按 `(root_index, path)` 排序。
 - [ ] **T4.7 PF-6 进阶**：`tree_size` 并行只读扫描（复用 Walk 或独立工作池）与 size-only 迭代器（不物化文件名）；ACL 只读子目录门控测试。
 - [ ] **T4.8 ENG-1 进阶**：基准 A/B 交替、node_modules/大量文件操作数/`--recycle` 语料、Defender/系统负载采集、`RRM_STATS` 原子计数器（open/list/set_disp/fallback/wakes/pace）。
+- [ ] **T4.9 PF-5 剩余**：TTY 无 `-f` 的并行→只读交接（保证提示顺序/退出码与 Git rm 一致）；顺序路径逐条显示分配优化（缓存根显示前缀/复用缓冲）。
 
 ## 2. 决策与验证记录
 

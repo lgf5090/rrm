@@ -217,6 +217,7 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
                 one_file_system: options.one_file_system,
                 quiet: options.quiet,
                 nice: options.nice,
+                verbose: false,
             };
             let report = purge::remove_trees(&roots, &plan);
             for (failed, error) in &report.failed {
@@ -470,20 +471,33 @@ fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::B
     remove_dir_tree(map, &native, options)
 }
 
-/// 递归删除一棵树：能确定不需要询问时走并行引擎，否则顺序遍历以便逐项询问/输出。
+/// 递归删除一棵树：能确定不需要询问时走并行引擎（含并行 `-v`），否则顺序遍历以便逐项询问。
 fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options) -> u8 {
-    // 脚本（stdin 不是终端）里即使没加 -f，只读项也不会触发询问；没有 -i/-v 就能走并行引擎。
+    // 脚本（stdin 不是终端）里即使没加 -f，只读项也不会触发询问；没有 -i 就能走并行引擎。
     let needs_prompt =
         options.interactive == Interactive::Always || (!options.force && stdin_is_terminal());
-    let fast = !needs_prompt && !options.verbose;
+    let fast = !needs_prompt;
     if fast {
         let plan = purge::Plan {
             threads: options.threads,
             one_file_system: options.one_file_system,
             quiet: options.quiet,
             nice: options.nice,
+            verbose: options.verbose,
         };
         let report = purge::remove_tree(path, &plan);
+        if options.verbose {
+            let mut out = io::BufWriter::new(io::stdout().lock());
+            for (done, is_dir) in &report.verbose {
+                let kind = if *is_dir {
+                    ItemKind::Dir
+                } else {
+                    ItemKind::File
+                };
+                write_removed(&mut out, map, kind, done);
+            }
+            let _ = out.flush();
+        }
         for (failed, error) in &report.failed {
             eprintln!(
                 "{}: cannot remove {}: {}",

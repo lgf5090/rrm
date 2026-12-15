@@ -62,6 +62,8 @@ pub struct Plan {
     pub quiet: bool,
     /// 让出 CPU/IO 优先级（THREAD_MODE_BACKGROUND_BEGIN），默认关闭。
     pub nice: bool,
+    /// 并行模式下记录每个成功删除的条目，供 `-v` 在结束后输出。
+    pub verbose: bool,
 }
 
 #[derive(Default)]
@@ -70,6 +72,8 @@ pub struct Report {
     pub bytes: u64,
     pub failed: Vec<(PathBuf, io::Error)>,
     pub cancelled: bool,
+    /// `verbose` 模式下的已删除条目（已去 `\\?\` 前缀，目录标记为 true）。
+    pub verbose: Vec<(PathBuf, bool)>,
 }
 
 /// 顺序遍历时的回调：询问、`-v` 输出、错误上报。路径都是绝对路径。
@@ -249,10 +253,12 @@ struct Walk<'a> {
     progress: &'a Progress,
     across: bool,
     one_file_system: bool,
-    /// `--one-file-system` 时起始卷的 GUID 名（多个根取第一个成功打开的卷）。
+    /// `--one-file-system` 时起始卷的 GUID 名（同一分组内相同）。
     root_volume: Option<String>,
     pace: &'a Pace,
     most: usize,
+    verbose: bool,
+    log: &'a Mutex<Vec<(PathBuf, bool)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -309,6 +315,7 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
         report.removed += part.removed;
         report.bytes += part.bytes;
         report.failed.append(&mut part.failed);
+        report.verbose.append(&mut part.verbose);
         if part.cancelled {
             report.cancelled = true;
             break;
@@ -377,6 +384,7 @@ fn remove_trees_group(
         });
 
     let pace = Pace::new();
+    let log = Mutex::new(Vec::new());
     let walk = Walk {
         queue: Mutex::new(Queue {
             nodes,
@@ -391,6 +399,8 @@ fn remove_trees_group(
         root_volume,
         pace: &pace,
         most: plan.threads.clamp(1, 32),
+        verbose: plan.verbose,
+        log: &log,
     };
 
     let caller = plan.nice.then(win::Background::begin);
@@ -425,6 +435,7 @@ fn remove_trees_group(
     report.cancelled = queue.cancelled;
     report.removed = progress.removed.load(Ordering::Relaxed);
     report.bytes = progress.bytes.load(Ordering::Relaxed);
+    report.verbose = std::mem::take(&mut *log.lock().unwrap());
     report
 }
 
@@ -602,6 +613,7 @@ impl Walk<'_> {
             }
         }
         let mut failed = false;
+        let mut logged_links = Vec::new();
         for child in &links {
             if self.is_cancelled() {
                 break;
@@ -625,6 +637,9 @@ impl Walk<'_> {
             match dir.remove_dir_link(&child.name) {
                 Ok(()) => {
                     self.progress.add(1, 0);
+                    if self.verbose {
+                        logged_links.push((win::plain(&path.join(child.os_name())), false));
+                    }
                     self.paced();
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -633,6 +648,9 @@ impl Walk<'_> {
                     failed = true;
                 }
             }
+        }
+        if !logged_links.is_empty() {
+            self.log.lock().unwrap().extend(logged_links);
         }
         let mut shares = Vec::new();
         if files.len() < PARALLEL_MIN {
@@ -699,6 +717,7 @@ impl Walk<'_> {
         let mut failed = false;
         let mut removed = 0u64;
         let mut bytes = 0u64;
+        let mut logged = Vec::new();
         for child in files {
             if self.is_cancelled() {
                 break;
@@ -718,6 +737,9 @@ impl Walk<'_> {
                     if child.kind == Kind::File && child.attrs & win::ATTR_REPARSE == 0 {
                         bytes += child.size;
                     }
+                    if self.verbose {
+                        logged.push((win::plain(&dir_path.join(child.os_name())), false));
+                    }
                     self.paced();
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -727,6 +749,9 @@ impl Walk<'_> {
                     failed = true;
                 }
             }
+        }
+        if !logged.is_empty() {
+            self.log.lock().unwrap().extend(logged);
         }
         if removed > 0 {
             self.progress.add(removed, bytes);
@@ -762,6 +787,9 @@ impl Walk<'_> {
                     Ok(dir) => match dir.delete() {
                         Ok(()) => {
                             self.progress.add(1, 0);
+                            if self.verbose {
+                                self.log.lock().unwrap().push((win::plain(&path), true));
+                            }
                             self.paced();
                         }
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -779,6 +807,9 @@ impl Walk<'_> {
                         match delete_dir(&path) {
                             Ok(()) => {
                                 self.progress.add(1, 0);
+                                if self.verbose {
+                                    self.log.lock().unwrap().push((win::plain(&path), true));
+                                }
                                 self.paced();
                             }
                             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -794,6 +825,9 @@ impl Walk<'_> {
                 None => match delete_dir(&path) {
                     Ok(()) => {
                         self.progress.add(1, 0);
+                        if self.verbose {
+                            self.log.lock().unwrap().push((win::plain(&path), true));
+                        }
                         self.paced();
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
