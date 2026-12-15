@@ -3,7 +3,7 @@
 //! 并行这条路上的要点：
 //! - 目录列表一次带回属性与大小（`FindFirstFileExW`），不对每个条目 stat；
 //! - 条目只存名字，完整路径到要删它时才拼，大文件夹里少几万次分配；
-//! - 大文件夹的文件按 16 个一份分给线程，子文件夹也并行；
+//! - 大文件夹的文件按自适应分片交给线程，且同一目录的分片共用父目录句柄；子文件夹也并行；
 //! - 每个文件夹只是“计数”，最后一个删完的人往上删父目录：不递归，多深都不爆栈；
 //! - 线程数自适应，看的是**吞吐**和**每次删除的 CPU 成本**，而且“上得快、下得慢”：
 //!   只要比见过的最好吞吐再快一点，就再加一档；连续两窗都没变快，才退回最好的档位。
@@ -21,8 +21,6 @@ use crate::win::{self, Child, Kind};
 
 /// 少于这个数目的文件就在当前线程直接删：开线程比删还贵。
 const PARALLEL_MIN: usize = 64;
-/// 一个大文件夹里的文件，一次交给一个线程多少个。
-const CHUNK: usize = 16;
 /// 多少次删除之后重新看一次并发数。
 const WINDOW: u32 = 128;
 /// 每次删除的 CPU 成本最多涨这么多；再涨就是纯排队，加了也白加。
@@ -173,17 +171,23 @@ struct Node {
     failed: bool,
 }
 
+/// 一个已打开的父目录：同一目录的文件分片共用它（`Arc<Dir>`），只需打开一次。
+struct Folder {
+    path: PathBuf,
+    dir: Option<Arc<win::Dir>>,
+}
+
 enum Task {
     Folder(usize),
-    /// 所属文件夹下标、它的路径、它的一份文件。
-    Files(usize, PathBuf, Vec<Child>),
+    /// 所属文件夹下标、它的父目录、它的一份文件。
+    Files(usize, Arc<Folder>, Vec<Child>),
 }
 
 #[derive(Default)]
 struct Queue {
     nodes: Vec<Node>,
     folders: Vec<usize>,
-    files: Vec<(usize, PathBuf, Vec<Child>)>,
+    files: Vec<(usize, Arc<Folder>, Vec<Child>)>,
     active: usize,
     allowed: usize,
     failed: Vec<(PathBuf, io::Error)>,
@@ -314,8 +318,9 @@ impl Walk<'_> {
         while let Some(task) = self.next(who) {
             seen += match task {
                 Task::Folder(node) => self.empty(node),
-                Task::Files(node, dir, files) => {
-                    let failed = self.remove(&dir, &files);
+                Task::Files(node, folder, files) => {
+                    let failed = self.remove(&folder.path, folder.dir.as_deref(), &files);
+                    drop(folder);
                     self.done(node, failed);
                     files.len()
                 }
@@ -399,17 +404,28 @@ impl Walk<'_> {
             children.into_iter().partition(|c| c.kind == Kind::Dir);
         let mut failed = false;
         let mut shares = Vec::new();
-        if files.len() < PARALLEL_MIN {
-            failed = self.remove(&path, &files);
+        // 父目录只打开一次：里面的文件都按“句柄 + 名字”删，大目录的分片也共用这个句柄。
+        let handle = if files.is_empty() {
+            None
         } else {
-            // 按 16 个一份切开：直接 take，不复制剩下的尾部（旧写法是 O(n²)）。
+            win::open_dir(&path).map(Arc::new)
+        };
+        if files.len() < PARALLEL_MIN {
+            failed = self.remove(&path, handle.as_deref(), &files);
+        } else {
+            // 分片大小随线程上限自适应：线程越多，每片越小；控制在 16..=256。
+            let per = (files.len() / (self.most * 8).max(1)).clamp(16, 256);
+            let folder = Arc::new(Folder {
+                path: path.clone(),
+                dir: handle.clone(),
+            });
             let mut iter = files.into_iter();
             loop {
-                let chunk: Vec<Child> = iter.by_ref().take(CHUNK).collect();
+                let chunk: Vec<Child> = iter.by_ref().take(per).collect();
                 if chunk.is_empty() {
                     break;
                 }
-                shares.push((node, path.clone(), chunk));
+                shares.push((node, Arc::clone(&folder), chunk));
             }
             // 从末尾取，所以先取到的是最前面的那一份。
             shares.reverse();
@@ -429,14 +445,15 @@ impl Walk<'_> {
         }
         queue.files.append(&mut shares);
         drop(queue);
+        // 必须在 done() 之前放下本地这份句柄：分片任务各自的 Arc 会在删完后释放，
+        // 小目录这里就是最后一个引用，留着会挡住目录本身的删除。
+        drop(handle);
         self.changed.notify_all();
         self.done(node, failed);
         count
     }
 
-    fn remove(&self, dir: &Path, files: &[Child]) -> bool {
-        // 父目录只打开一次：里面的文件都按“句柄 + 名字”删，省掉每条路径的重新解析。
-        let handle = win::open_dir(dir);
+    fn remove(&self, dir: &Path, handle: Option<&win::Dir>, files: &[Child]) -> bool {
         let mut failed = false;
         for child in files {
             if self.is_cancelled() {
@@ -450,7 +467,7 @@ impl Walk<'_> {
                     fs::remove_dir(dir.join(child.os_name()))
                 }
                 Kind::Dir => continue,
-                Kind::File => match &handle {
+                Kind::File => match handle {
                     // 删失败只在"相对删除本身走不通"时才按完整路径再来一次：只读文件
                     // （PermissionDenied）要清属性，少数文件系统不支持相对打开时也能照旧删掉。
                     Some(handle) => handle.remove_file(&child.name).or_else(|e| {

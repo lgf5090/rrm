@@ -158,7 +158,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T1.11 shell32/advapi32 按需加载 + `crt-static`（P-11） | 1 | P1 | T0.1 | `[x]` | 3h | 1h | | 2026-12-15 | perf(win): shell32/advapi32 按需从 System32 加载，启用 crt-static（P-11） | 导入表只剩 4 个 DLL |
 | T1.12 MSRV 1.88 + 补 LICENSE（E-1/E-2） | 1 | P1 | T0.1 | `[x]` | 0.5h | 0.2h | | 2026-12-15 | chore: 修正 MSRV 为 1.88 并补 AGPL-3.0 LICENSE（E-1/E-2） | LICENSE 来自 SPDX 文本 |
 | T2.1 脚本 `-r` 走并行 + 顺序路径开销（P-3） | 2 | P0 | T0.2, T1.7 | `[x]` | 3h | 0.6h | | 2026-12-15 | perf(main): 脚本 -r 走并行引擎，缓存 base 并缓冲 -v 输出（P-3） | 2.29×（6455→2820 ms） |
-| T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
+| T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） | 2 | P1 | T0.2 | `[x]` | 2h | 0.4h | | 2026-12-15 | perf(purge): 同一目录文件分片共用父目录句柄，分片自适应（P-4） | 基准噪声内 |
 | T2.3 锁热点与惊群（P-5） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
 | T2.4 删除语义 Ex：POSIX + IGNORE_READONLY（P-2/F-10） | 2 | P0 | T0.2 | `[x]` | 3h | 0.5h | | 2026-12-15 | perf(win): 删除改用 FileDispositionInformationEx（POSIX + 忽略只读）（P-2/F-10） | 只读 4037→1386 ms（2.9×） |
 | T2.5 文件名 `Box<[u16]>`（P-6） | 2 | P1 | T0.2 | `[x]` | 3h | 0.4h | | 2026-12-15 | perf(win): 目录条目名改为 Box<[u16]>，删除不再二次转码（P-6） | 单目录基准噪声内 |
@@ -570,7 +570,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 基准（`bench-results/20261215-121345.json`，quick 2 次中位）：`-r (stdin=null)` **6455 → 2820 ms（−56.3%，2.29×）**；`-rv` 6399 → 5800 ms（−9.4%）；其余项受机器噪声影响 ±3–6%。
   - 新增 `scripted_recursive_delete_handles_read_only_entries_without_a_terminal`；`cargo test` 全过（114），clippy 干净。
 
-### T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） `[ ]`
+### T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） `[x]`
 
 - **优先级/预计/依赖**：P1 / 2h / T0.2 ｜ **对应报告**：P-4
 - **涉及位置**：`src/purge.rs:25,165-180,370-465`
@@ -609,7 +609,9 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
      ```
 - **边界与坑**：`Folder` 需 `Send + Sync`（`Arc<Dir>` 满足：`Dir(isize)` 自动 Send+Sync）；`empty()` 小目录分支的 `handle` 必须在 `done()` 前 `drop`；`CHUNK` 常量改为默认值/删掉。
 - **验收标准**：大目录（1 目录 × 4,000 文件）基准不退化；`open_dir` 调用次数 = 目录数（可临时打日志或用 `--quick` 对比）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。新增 `Folder { path, dir: Option<Arc<win::Dir>> }`；`Task::Files` / `queue.files` 携带 `Arc<Folder>`；`empty()` 每目录只在有文件时 `open_dir` 一次，大目录按 `files.len() / (most*8)` 切成 16..=256 的分片共用同一句柄，小目录直接 `remove(&path, handle.as_deref(), …)`；`drop(handle)` 提到 `done()` 之前避免句柄挡住目录删除；删除 `CHUNK` 常量。
+  - 基准（`bench-results/20261215-123046.json`，quick 2 次中位，vs `122543`）：`flat -rf` 2748 vs 2801 ms（−1.9%）、`many -rf` +2.2%/-j 8 +7.5%（噪声）；同轮 `ro` −3.2~3.4%。
+  - `cargo test` 115 passed，clippy 干净。
 
 ### T2.3 锁热点与惊群（P-5） `[ ]`
 
