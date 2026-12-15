@@ -156,7 +156,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T1.9 文案/杂项：`--permanent`、`-j` 统一、`SHCNE_UPDATEDIR`、`list` 边界（F-15/R-2/R-5） | 1 | P1 | T0.1 | `[x]` | 1h | 0.5h | | 2026-12-15 | fix: 回收站文案/通知、-j 上限统一 32、list 边界（F-15） | 4 项小修 |
 | T1.10 默认关闭后台 I/O 模式 + `--nice`（P-7） | 1 | P1 | T0.2 | `[x]` | 2h | 0.4h | | 2026-12-15 | perf(purge): 默认不再进入后台 I/O 模式，新增 --nice（P-7） | 基准无退化（噪声内） |
 | T1.11 shell32/advapi32 按需加载 + `crt-static`（P-11） | 1 | P1 | T0.1 | `[x]` | 3h | 1h | | 2026-12-15 | perf(win): shell32/advapi32 按需从 System32 加载，启用 crt-static（P-11） | 导入表只剩 4 个 DLL |
-| T1.12 MSRV 1.88 + 补 LICENSE（E-1/E-2） | 1 | P1 | T0.1 | `[ ]` | 0.5h | | | | | |
+| T1.12 MSRV 1.88 + 补 LICENSE（E-1/E-2） | 1 | P1 | T0.1 | `[x]` | 0.5h | 0.2h | | 2026-12-15 | chore: 修正 MSRV 为 1.88 并补 AGPL-3.0 LICENSE（E-1/E-2） | LICENSE 来自 SPDX 文本 |
 | T2.1 脚本 `-r` 走并行 + 顺序路径开销（P-3） | 2 | P0 | T0.2, T1.7 | `[ ]` | 3h | | | | | 2.28× |
 | T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
 | T2.3 锁热点与惊群（P-5） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
@@ -515,14 +515,14 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 体积 331,776 → 437,248（+105 KB，静态 CRT 代价）；`rrm --version` 20 次均值 41.8 → 32.1 ms（含环境进程创建开销，趋势向好）。
   - `cargo test` 112 passed，clippy 干净；`scripts/probe.py` 导入表检查 OK。
 
-### T1.12 MSRV 1.88 + 补 LICENSE（E-1 / E-2） `[ ]`
+### T1.12 MSRV 1.88 + 补 LICENSE（E-1 / E-2） `[x]`
 
 - **优先级/预计/依赖**：P1 / 0.5h / T0.1
 - **改法**：
   1. `Cargo.toml:5` `rust-version = "1.85"` → `"1.88"`（代码使用 let-chains，1.88 才在 edition 2024 稳定）。
   2. 仓库根新增 `LICENSE`：AGPL-3.0-only 全文（从 https://www.gnu.org/licenses/agpl-3.0.txt 获取，或复用 Arke 仓库的 LICENSE；文件头保留标准 AGPL 文本，不改动）。
 - **验收标准**：`cargo metadata` 通过；`LICENSE` 存在且为完整 AGPL-3.0 文本；README 许可节与之一致。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`Cargo.toml` `rust-version = "1.88"`；仓库根新增 `LICENSE`（AGPL-3.0-only 全文 235 行，取自 SPDX license-list-data）。`cargo test` 112 passed，clippy 干净。
 
 ---
 

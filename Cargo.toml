@@ -2,7 +2,7 @@
 name = "rrm"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Windows 上极快的永久删除 / 移入回收站（两条删除算法移植自 Arke）"
 license = "AGPL-3.0-only"
 publish = false
