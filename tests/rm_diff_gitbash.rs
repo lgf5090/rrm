@@ -63,6 +63,7 @@ fn category(output: &Output) -> String {
         ("unrecognized option", "bad-option"),
         ("missing operand", "missing-operand"),
         ("remove write-protected", "asked-write-protected"),
+        ("remove regular empty file", "asked"),
         ("remove regular file", "asked"),
         ("descend into directory", "asked-descend"),
         ("remove 1 argument", "asked-arguments"),
@@ -143,6 +144,10 @@ fn tree_of_files(sb: &Sandbox) {
 fn read_only_file(sb: &Sandbox) {
     let file = sb.file("ro.txt", "x");
     sb.read_only(&file);
+}
+
+fn empty_file(sb: &Sandbox) {
+    sb.file("e.txt", "");
 }
 
 fn four_files(sb: &Sandbox) {
@@ -323,6 +328,17 @@ fn interactive_once_declined() {
         setup: four_files,
         options: &["-I"],
         operands: &["f0.txt", "f1.txt", "f2.txt", "f3.txt"],
+        input: Some("n\n"),
+    });
+}
+
+#[test]
+fn an_empty_file_with_interactive() {
+    compare(&Scenario {
+        name: "empty-i",
+        setup: empty_file,
+        options: &["-i"],
+        operands: &["e.txt"],
         input: Some("n\n"),
     });
 }

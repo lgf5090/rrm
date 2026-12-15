@@ -149,3 +149,32 @@ fn interactive_long_form_matches_short() {
     assert!(out.stderr_has("remove regular file"), "{}", out.stderr);
     assert!(second.exists());
 }
+
+#[test]
+fn i_empty_file_says_regular_empty_file() {
+    let sb = Sandbox::new("i-empty");
+    let file = sb.file("empty.txt", "");
+    let out = run(&["-i", file.to_string_lossy().as_ref()], Some("n\n"));
+    assert!(
+        out.stderr_has("remove regular empty file"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(out.status, 0);
+    assert!(file.exists());
+}
+
+#[test]
+fn i_read_only_file_is_called_write_protected() {
+    let sb = Sandbox::new("i-readonly");
+    let file = sb.file("ro.txt", "x");
+    sb.read_only(&file);
+    let out = run(&["-i", file.to_string_lossy().as_ref()], Some("n\n"));
+    assert!(
+        out.stderr_has("remove write-protected regular file"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(out.status, 0);
+    assert!(file.exists());
+}

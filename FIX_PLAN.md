@@ -918,7 +918,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **进度记录**：2026-12-15 完成。`Child` 增 `reparse_tag`（非重解析点 0）；`win` 新增 `IO_REPARSE_TAG_MOUNT_POINT`、`volume_name_of_root`、`mount_target_volume`（`plain` 后补 `\` 调 `GetVolumeNameForVolumeMountPointW`）、`is_other_volume_mount(link, tag, root_volume)`（仅 `tag == MOUNT_POINT` 且能取到根卷/目标卷且不同才跳过）；`Walk` 增 `root_volume`（多根取第一个成功根），并行/顺序引擎的 `DirLink` 分支不再一律跳过，仅跨卷挂载点打印 `rrm: skipping '<path>', since it's on a different device` 并保留；同卷 junction/目录符号链接照常只删链接本身；竞态被替换为链接的目录也查 `attribute_tag` 复核。README/HELP 同步修正“连链接也不删”的过度声明。
   - 测试：`rm_links.rs` 原 `one_file_system_keeps_junctions_alone` 改为 `one_file_system_still_removes_same_volume_junctions`（同卷 junction 树完整删除且目标完好）；新增 `only_mount_point_tags_need_a_volume_check` 单测（symlink tag 不比较卷、目标卷取不到按链接删除）。本机无第二卷/管理员 `mountvol`，跨卷挂载点真实创建跳过并在测试注释说明。`cargo test --test rm_links --test rm_engine` 全过，clippy 干净。
 
-### T3.3 询问措辞（F-8） `[ ]`
+### T3.3 询问措辞（F-8） `[x]`
 
 - **优先级/预计/依赖**：P2 / 1.5h / T0.1 ｜ **对应报告**：F-8
 - **涉及位置**：`src/main.rs:306-322`
@@ -946,7 +946,9 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   （可选）`-i` 的 descend 询问对只读目录加 `write-protected`：需给 `Sink::descend` 加 `attrs` 参数，改动小。
 - **验收标准**：`rrm -i empty.txt` 文案 `remove regular empty file` 与 Git rm 一致；带 R 属性的目录在 TTY 下不再触发 `write-protected directory` 询问。
 - **新增测试**：`rm_interactive.rs` 空文件/只读文件措辞断言；`rm_diff_gitbash.rs` 增加空文件 `-i` 场景（比较错误类别需扩展 `category()` 识别 `regular empty file`）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`main::allow` 对 `ItemKind::File` 用 `fs::symlink_metadata(path).len()==0` 区分 `regular empty file`；`write_protected = !force && kind != Dir && attrs&READONLY`，`-i` 与只读询问统一输出 `remove [write-protected ]{what} '...'?`（与 Git rm 实测一致：`-i` 只读文件也是 write-protected 措辞，目录 R 属性不算）；`Reporter::allow` 的无锁预判同步加 `kind != Dir`。未做可选 descend 的只读目录措辞。
+  - 差分探针实测 Git rm：空文件 `-i` → `remove regular empty file`；只读文件 `-i` → `remove write-protected regular file`，按此对齐。
+  - 新增测试：`i_empty_file_says_regular_empty_file`、`i_read_only_file_is_called_write_protected`；`rm_diff_gitbash.rs` 新增 `an_empty_file_with_interactive` 并扩展 `category()` 的 `remove regular empty file`。`cargo test --test rm_interactive --test rm_diff_gitbash` 全过（20 + 11），clippy 干净。
 
 ### T3.4 输出分隔符 + quotearg 转义（F-9 / S-6） `[ ]`
 

@@ -417,7 +417,10 @@ impl Sink for Reporter<'_> {
 
     fn allow(&mut self, kind: ItemKind, path: &Path, attrs: u32) -> bool {
         let needs_prompt = self.options.interactive == Interactive::Always
-            || (!self.options.force && attrs & win::ATTR_READONLY != 0 && stdin_is_terminal());
+            || (!self.options.force
+                && kind != ItemKind::Dir
+                && attrs & win::ATTR_READONLY != 0
+                && stdin_is_terminal());
         if !needs_prompt {
             return true;
         }
@@ -440,18 +443,23 @@ impl Sink for Reporter<'_> {
 /// （与 GNU rm 一致：脚本里 stdin 不是终端，不问）。
 fn allow(map: &Mapped, kind: ItemKind, path: &Path, attrs: u32, options: &Options) -> bool {
     let what = match kind {
-        ItemKind::File => "regular file",
+        ItemKind::File => {
+            let empty = fs::symlink_metadata(path).is_ok_and(|meta| meta.len() == 0);
+            if empty {
+                "regular empty file"
+            } else {
+                "regular file"
+            }
+        }
         ItemKind::Link => "symbolic link",
         ItemKind::Dir => "directory",
     };
-    if options.interactive == Interactive::Always {
-        return ask(&format!("remove {what} '{}'? ", map.show(path)));
-    }
-    if !options.force && attrs & win::ATTR_READONLY != 0 && stdin_is_terminal() {
-        return ask(&format!(
-            "remove write-protected {what} '{}'? ",
-            map.show(path)
-        ));
+    // 目录的 R 属性是“自定义文件夹”标志，不代表写保护；只读文件在 -i 下也会说 write-protected。
+    let write_protected =
+        !options.force && kind != ItemKind::Dir && attrs & win::ATTR_READONLY != 0;
+    if options.interactive == Interactive::Always || (write_protected && stdin_is_terminal()) {
+        let prefix = if write_protected { "write-protected " } else { "" };
+        return ask(&format!("remove {prefix}{what} '{}'? ", map.show(path)));
     }
     true
 }
