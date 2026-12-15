@@ -1,0 +1,83 @@
+# rrm v4 修复计划（可执行 · 进度跟踪）
+
+> 依据：`REVIEW_REPORT_v4.md`（2026-12-16，含 v3 核验整合）
+> 目标：按 性能 ＞ 功能对齐 ＞ 安全 的顺序完成可验证的修复；每个提交只做一个逻辑主题，**提交前先更新本文件对应任务状态与验证摘要**。
+> 原则：简单优先、行为变更必须带测试或差分证据、不引入第三方依赖、`cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test` 全绿。
+
+## 0. 状态图例
+
+- `[ ]` 待办｜`[~]` 进行中｜`[x]` 已完成（附验证摘要）｜`[-]` 取消/延后（写明理由）
+
+## 1. 任务看板
+
+### 阶段 D：计划与基线
+
+- [x] **D-0 建立 v4 计划与规格基线**：提交 `REVIEW_REPORT_v4.md` 与本计划，记录 152 tests / clippy clean 基线。
+  - 验证：`cargo test --quiet`（152 passed）、`cargo clippy --all-targets -- -D warnings`（干净）；release 470,016 B。
+
+### 阶段 P0：即时止血（功能/安全，低风险）
+
+- [ ] **T1.1 FN-1 非 UTF-16 操作数路径保留 + 实测删除**：
+  - `paths::map` 构造路径时不再经过 lossy `String`（Windows/UNC/相对/盘符/UNC 正斜杠用原始 OsString/宽字符变换；MSYS/WSL 前缀 ASCII 也保留尾部宽字符）。
+  - 测试：`a\u{D800}b.txt` 用 `rrm -f` 与 `rrm` 均能删除（集成测试用 `OsStringExt`/`Command::arg`）。
+- [ ] **T1.2 FN-6 `//?/` verbatim 护栏误拒**：
+  - `refuses_dot` 识别 `//?/`、`//?/UNC/` 与 `\\?\` 同样走 verbatim 分支（或基于映射后路径判断），同时保留 `.`/`..` 拒绝。
+  - 测试：`//?/C:/.../...` 可删；`//?/C:/a/.`、`/..` 仍拒绝；现有 7 种归一化用例保持。
+- [ ] **T1.3 SEC-4 + SEC-5 输出转义补缺**：
+  - `quote()` 覆盖 Unicode Cf/行分隔符（U+061C, U+200B–200F, U+202A–202E, U+2060–2069, U+FEFF, U+2028/2029 等），单测。
+  - `recycle.rs` verbose 失败输出统一走 `prog()` + `quote()`（不再裸 `shown.display()`）。
+- [ ] **T1.4 SEC-3 + SEC-7 win.rs 加固**：
+  - `user_sid` 改用对齐 `Vec<u64>` 缓冲，循环处理 `ERROR_INSUFFICIENT_BUFFER`；确保 token 全路径关闭。
+  - `nt_open_relative` 长度改 `u16::try_from`，超长返回错误而非 release 截断。
+- [ ] **T1.5 FN-11 + FN-12 交互/选项对齐**：
+  - `ask()` 按 GNU `rpmatch` 口径接受 `y`/`Y` 前缀（`yeah` 也算肯定）。
+  - `--interactive` 增加 `yes/no/none`（可含无歧义前缀），`--preserve-root` 非法值文案 GNU 风格并列出合法值；单测/集成测试。
+- [ ] **T1.6 FN-8 + FN-13**：
+  - `-d` 非空只读目录：先判空（在 allow 之后）再走清只读逻辑，失败不修改只读属性；测试属性保持。
+  - 锁定 `link\`/`link/` 安全行为（rrm 只删链接不碰目标）测试 + README 差异说明；README 点名裸 `/` 保护。
+
+### 阶段 P1：核心性能与多根/顺序引擎语义
+
+- [ ] **T2.1 PF-1 `Dir::list()` 复用枚举缓冲**：
+  - 线程本地复用 64 KiB 缓冲（`thread_local! RefCell<Vec<u64>>`，避免每目录分配清零），不改变 `Dir::list()` 对外语义。
+  - 验收：现有测试全绿；基准 dirs4000 默认相对 -j1 改善（记录同轮数据）。
+- [ ] **T2.2 PF-2 唤醒惊群收敛**：
+  - `work()` 仅 `finished`（active==0/cancelled）`notify_all`；其他情况有空槽 `notify_one`；`paced()` 升档按新增槽 `notify_one`；避免 `empty()` 后重复全唤醒。
+  - 验收：压力测试/超时测试通过（无丢失唤醒/死锁），`-j 32` + 多目录测试通过。
+- [ ] **T2.3 FN-2 + FN-4 + FN-10 顺序引擎语义**：
+  - `Frame` 增 `blocked`：删除失败、descend 被拒、`--one-file-system` 跳过 → blocked 传播，不重复报祖先、不再询问祖先；文件 `-i` 被拒保持与 Git rm 实测一致（不设 blocked）。
+  - 空目录 `-i` 只问 `remove directory`（先 `list()` 判空；非空才 descend 询问）；顶层与树内统一。
+  - 测试：锁定文件 `-rv` 仅 1 条错误；拒绝 descend 无父追问且退出 0；空目录一问；与 Git rm 差分。
+- [ ] **T2.4 PF-4 + FN-3 多根按卷元数据与 `across` 策略**：
+  - `Node` 记录所属根（或按卷分组）：`across` 仅对确认旋转介质关闭目录级并行（UNC/远程/可移动/未知默认开启）；`root_volume` 按根比较；`--one-file-system` 在多卷根下正确。
+  - 测试：多根同卷 junction/挂载判定单测；现有同卷用例与基准不回退。
+- [ ] **T2.5 PF-3 + ENG-5 操作数分类/Top-level 句柄化（第一批）**：
+  - 引入最小 `Target`/缓存，消除 `Mapped.base` 重复 absolute、目录外操作数的重复卷根检查；非交互顶层文件走单句柄 `Ex` 删除（失败保留安全回退）。
+  - 验收：文件操作数 CREATE 次数显著下降（`-rf file` 从 5 次目标 ≤3，`-f file` 从 2 次目标 1）；测试全绿。
+- [ ] **T2.6 FN-9 错误文案与空操作数（高频部分）**：
+  - `reason()` 增加 32/33/19/123/267/303/1920 等映射，去除 `(os error N)` 后缀；空操作数输出 `No such file or directory`。
+  - 多根错误排序按根序（若未在重构中一并完成）。差分测试锁定文件/空操作数。
+
+### 阶段 P2：慢路径与回收站
+
+- [ ] **T3.1 PF-5 `-v`/TTY 慢路径（阶段性）**：
+  - 顺序输出减少逐条 `win::plain` 分配；评估并实现 TTY 只读交接或并行 `-v`（视实现风险选择，至少让无只读项的 TTY `-r` 不再整棵串行或文档明确）。
+- [ ] **T3.2 PF-6 + FN-5 `tree_size` 只读/栈式/复用缓冲（+并行如可行）**：
+  - 新增只读子目录打开（不带 DELETE），`pending` 存 `(Arc<Dir>, name)` 弹出再开；复用 `Dir::list` 缓冲/减少名字分配；ACL 只读子目录不再误报；句柄数受控。
+  - 验收：`--recycle` 目录路径语义测试/单测通过；性能对照记录。
+- [ ] **T3.3 ENG-1 基准脚本与 `RRM_STATS`（先决可观测性）**：
+  - `bench.py` 严格退出码校验、dirs4000/node_modules 语料、更多 trial/交替、CPU/环境记录（至少核心项）；按需加 `RRM_STATS` 计数。
+- [ ] **T3.4 ENG-2/3/4 测试、文档、CI 收尾**：
+  - 补齐本轮新增测试；README 漂移修正（MSRV、回收站描述、二进制大小、ping）；CI MSRV/`--locked`/probe；`cargo fmt --check`。
+
+### 阶段 P3：条件性/低优先（视风险与时间，不做则记录理由）
+
+- [ ] **T4.1 SEC-1 移除递归全路径回退**：句柄清只读 + 重试；`Arc::try_unwrap` 失败不 `delete_dir(&path)`；需专项测试。
+- [ ] **T4.2 SEC-2 顶层祖先 TOCTOU**：提权时最终路径比对或文档威胁模型。
+- [ ] **T4.3 PF-7 Node 懒路径/槽位复用、PF-8 调速对照、PF-9 流式枚举、SEC-8 备份语义**：实验/条件项，至少记录复现方法与不做理由。
+
+## 2. 决策与验证记录
+
+| 日期 | 任务 | 决策/验证 |
+|---|---|---|
+| 2026-12-16 | D-0 | 基线：`cargo test --quiet` 152 passed；`cargo clippy --all-targets -- -D warnings` 干净；release 470,016 B。 |
