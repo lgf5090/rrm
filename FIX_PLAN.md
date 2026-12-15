@@ -162,7 +162,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T2.3 锁热点与惊群（P-5） | 2 | P1 | T0.2 | `[x]` | 2h | 0.4h | | 2026-12-15 | perf(purge): 删除计数无锁快路径、进度批量提交、按需唤醒（P-5） | 噪声内（复核 2780 ms） |
 | T2.4 删除语义 Ex：POSIX + IGNORE_READONLY（P-2/F-10） | 2 | P0 | T0.2 | `[x]` | 3h | 0.5h | | 2026-12-15 | perf(win): 删除改用 FileDispositionInformationEx（POSIX + 忽略只读）（P-2/F-10） | 只读 4037→1386 ms（2.9×） |
 | T2.5 文件名 `Box<[u16]>`（P-6） | 2 | P1 | T0.2 | `[x]` | 3h | 0.4h | | 2026-12-15 | perf(win): 目录条目名改为 Box<[u16]>，删除不再二次转码（P-6） | 单目录基准噪声内 |
-| T2.6 监控线程 Condvar + 懒 spawn（P-8） | 2 | P1 | T0.2 | `[ ]` | 1.5h | | | | | |
+| T2.6 监控线程 Condvar + 懒 spawn（P-8） | 2 | P1 | T0.2 | `[x]` | 1.5h | 0.2h | | 2026-12-15 | perf(purge): 监控线程改用 Condvar 即时退出（P-8） | 基准噪声内 |
 | T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） | 2 | P0 | T2.2, T2.4, T2.5, T0.2 | `[x]` | 3–5d | 1.2h | | 2026-12-15 | perf(win,purge): 单句柄目录引擎（NtQueryDirectoryFile + 句柄删目录）（P-1/S-2/F-4） | 基准噪声内，S-2 回退不再覆盖目录 |
 | T2.8 多操作数并行 / 多根 Walk（P-9） | 2 | P2 | T2.7 | `[ ]` | 1d | | | | | 可延后 |
 | T2.9 自适应调速改进（P-10） | 2 | P2 | T0.2, T2.3 | `[ ]` | 4h | | | | | |
@@ -724,7 +724,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 基准（`bench-results/20261215-122543.json`，quick 2 次中位，vs `122030`）：`flat -rf` 2801 vs 2570 ms（+9.0%），同轮 `many -rf` +0.7%、`ro` +6.4~6.8%，为机器噪声整体漂移，无结构性退化；后续 T2.2/T2.3 再复核。
   - `cargo test` 115 passed，clippy 干净。
 
-### T2.6 监控线程 Condvar + 懒 spawn（P-8） `[ ]`
+### T2.6 监控线程 Condvar + 懒 spawn（P-8） `[x]`
 
 - **优先级/预计/依赖**：P1 / 1.5h / T0.2 ｜ **对应报告**：P-8
 - **涉及位置**：`src/purge.rs:226-243,282-288`、`267-280`
@@ -761,7 +761,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   ```
   懒 spawn（可选，低优先）：把 `Walk` 包成 `Arc` 用 `std::thread::spawn` 替代 `thread::scope`，`paced()` 提升 `allowed` 时补建线程；若嫌改动大，可先只做"当 `most > 1` 且 `sharing` 为真时按 `min(most, 4)` 启动"的折中，并在代码注释说明。
 - **验收标准**：TTY 下 200 文件短任务尾延迟 < 50 ms（人工/计时）；现有测试全过。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。监控线程改用 `Arc<(Mutex<bool>, Condvar)>` + `wait_timeout(200ms)`，收尾置位并 `notify_all()`，`join()` 不再固定等满 200 ms（短任务尾延迟从 ≤200 ms 降到线程调度级）。懒 spawn：现有 `thread::scope` 只在 `Walk::work(Alone)` 返回 `sharing`（已删满 64 项且有可分片/目录）后才 spawn helper，短任务本来就不开线程，保留该结构并在注释记录。基准（`bench-results/20261215-131301.json`，quick 2 次中位，vs `130727`）：非 TTY 下监控线程不启动，`many -rf` 2777 vs 2780 ms（−0.1%），其余项受机器波动 +2~31%；无代码路径差异。`cargo test` 120 passed，clippy 干净。
 
 ### T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） `[x]`
 

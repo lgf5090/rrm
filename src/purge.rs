@@ -13,7 +13,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -268,19 +268,26 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
         }
     };
     let progress = Arc::new(Progress::default());
-    let stop = Arc::new(AtomicBool::new(false));
+    // 监控线程用 Condvar 等待：收尾时立即唤醒，不会为了一下短删除白等 200 ms。
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let monitor = (!plan.quiet && std::io::IsTerminal::is_terminal(&std::io::stderr())).then(|| {
         let progress = Arc::clone(&progress);
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
             use std::io::Write as _;
+            let (lock, cv) = &*stop;
+            let mut done = lock.lock().unwrap();
             let mut last = 0u64;
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(200));
-                let done = progress.removed.load(Ordering::Relaxed);
-                let rate = done.saturating_sub(last) * 5;
-                last = done;
-                let _ = write!(std::io::stderr(), "\r删除中 {done} 项  {rate}/s      ");
+            loop {
+                let (guard, _) = cv.wait_timeout(done, Duration::from_millis(200)).unwrap();
+                done = guard;
+                if *done {
+                    break;
+                }
+                let now = progress.removed.load(Ordering::Relaxed);
+                let rate = now.saturating_sub(last) * 5;
+                last = now;
+                let _ = write!(std::io::stderr(), "\r删除中 {now} 项  {rate}/s      ");
                 let _ = std::io::stderr().flush();
             }
         })
@@ -326,7 +333,11 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
     }
     drop(caller);
 
-    stop.store(true, Ordering::Relaxed);
+    {
+        let (lock, cv) = &*stop;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
     if let Some(monitor) = monitor {
         let _ = monitor.join();
         use std::io::Write as _;
