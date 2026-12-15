@@ -97,7 +97,9 @@
 
 ### 阶段 P3：条件性/低优先（视风险与时间，不做则记录理由）
 
-- [ ] **T4.1 SEC-1 移除递归全路径回退**：句柄清只读 + 重试；`Arc::try_unwrap` 失败不 `delete_dir(&path)`；需专项测试。
+- [x] **T4.1 SEC-1 移除递归全路径回退**：句柄清只读 + 重试；`Arc::try_unwrap` 失败不 `delete_dir(&path)`；需专项测试。
+  - 实现：`win::clear_readonly_handle`（`NtQueryInformationFile`/`NtSetInformationFile` FileBasicInformation 在已开句柄上清只读）；`Dir::remove_file` 在 PermissionDenied/50/87 时清只读并重试；删除并行/顺序引擎的 `or_else` 全路径回退与 `may_fallback_to_path`；`done()` 的 Arc 失败/无句柄分支改为报错，不再 `delete_dir(&path)`。
+  - 验证：`--bin rrm` 54（移除旧回退单测）、`rm_basic` 28、`rm_engine` 8（含只读负载/共享删除/锁文件）passed；clippy 干净。
 - [ ] **T4.2 SEC-2 顶层祖先 TOCTOU**：提权时最终路径比对或文档威胁模型。
 - [ ] **T4.3 PF-7 Node 懒路径/槽位复用、PF-8 调速对照、PF-9 流式枚举、SEC-8 备份语义**：实验/条件项，至少记录复现方法与不做理由。
 - [ ] **T4.4 FN-4 后半：`mount_target_volume` 长路径/verbatim 查询**：改用 `\\?\` 候选或句柄解析挂载目标，失败时 fail-closed（跳过并提示）；需跨卷 junction 门控测试验证。

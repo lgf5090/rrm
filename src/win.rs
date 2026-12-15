@@ -39,6 +39,8 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// `NtSetInformationFile` 的信息类：`FILE_DISPOSITION_INFORMATION`（传统语义，单字节 BOOLEAN）。
 const FILE_DISPOSITION_INFORMATION: u32 = 13;
+/// `FILE_BASIC_INFORMATION`：句柄上读/清只读属性（不经过完整路径）。
+const FILE_BASIC_INFORMATION: u32 = 4;
 /// `FileDispositionInformationEx`（POSIX 语义 + 忽略只读）。
 const FILE_DISPOSITION_INFORMATION_EX: u32 = 64;
 const FILE_DISPOSITION_DELETE: u32 = 0x0000_0001;
@@ -185,6 +187,13 @@ unsafe extern "system" {
         options: u32,
     ) -> i32;
     fn NtSetInformationFile(
+        handle: isize,
+        status: *mut IoStatusBlock,
+        info: *mut core::ffi::c_void,
+        len: u32,
+        class: u32,
+    ) -> i32;
+    fn NtQueryInformationFile(
         handle: isize,
         status: *mut IoStatusBlock,
         info: *mut core::ffi::c_void,
@@ -625,7 +634,22 @@ impl Dir {
             FILE_NON_DIRECTORY_FILE | FILE_FLAG_OPEN_REPARSE_POINT,
         )?;
         let mut status = IoStatusBlock::default();
-        let marked = mark_delete(handle, &mut status);
+        let mut marked = mark_delete(handle, &mut status);
+        if let Err(error) = &marked
+            && (error.kind() == io::ErrorKind::PermissionDenied
+                || matches!(error.raw_os_error(), Some(50 | 87)))
+        {
+            // 老文件系统（Ex 不支持 + 传统语义拒绝只读）在同一句柄上清只读再试，
+            // 不再退回完整路径（避免祖先被换成链接时跟随）。
+            match clear_readonly_handle(handle) {
+                Ok(true) => {
+                    status = IoStatusBlock::default();
+                    marked = mark_delete(handle, &mut status);
+                }
+                Ok(false) => {}
+                Err(clear_error) => marked = Err(clear_error),
+            }
+        }
         // SAFETY: handle 由本函数打开，只关闭一次。
         unsafe { CloseHandle(handle) };
         marked
@@ -838,6 +862,58 @@ impl Dir {
 #[repr(C)]
 struct DispositionEx {
     flags: u32,
+}
+
+/// `FILE_BASIC_INFORMATION`（x64 40 字节：4 个 LARGE_INTEGER 时间 + ULONG 属性 + 4 字节填充）。
+#[repr(C)]
+#[derive(Default)]
+struct FileBasicInfo {
+    creation: i64,
+    last_access: i64,
+    last_write: i64,
+    change: i64,
+    attributes: u32,
+    _padding: u32,
+}
+
+/// 通过已打开的句柄清掉只读属性；返回是否确实清掉了（原本不是只读则 false）。
+/// 只用于相对删除失败后的原地重试，绝不重新解析完整路径。
+fn clear_readonly_handle(handle: isize) -> io::Result<bool> {
+    let mut status = IoStatusBlock::default();
+    let mut info = FileBasicInfo::default();
+    // SAFETY: handle 有效；info 可写且长度为结构大小。
+    let queried = unsafe {
+        NtQueryInformationFile(
+            handle,
+            &mut status,
+            (&mut info as *mut FileBasicInfo).cast(),
+            std::mem::size_of::<FileBasicInfo>() as u32,
+            FILE_BASIC_INFORMATION,
+        )
+    };
+    if queried < 0 {
+        return Err(nt_error(queried));
+    }
+    if info.attributes & ATTR_READONLY == 0 {
+        return Ok(false);
+    }
+    info.attributes &= !ATTR_READONLY;
+    let mut status = IoStatusBlock::default();
+    // SAFETY: handle 有效；info 在调用期间存活，长度就是结构大小。
+    let updated = unsafe {
+        NtSetInformationFile(
+            handle,
+            &mut status,
+            (&mut info as *mut FileBasicInfo).cast(),
+            std::mem::size_of::<FileBasicInfo>() as u32,
+            FILE_BASIC_INFORMATION,
+        )
+    };
+    if updated < 0 {
+        Err(nt_error(updated))
+    } else {
+        Ok(true)
+    }
 }
 
 /// 给打开的句柄设置删除标记：优先 `FileDispositionInformationEx`（POSIX 语义：名字立即消失，
