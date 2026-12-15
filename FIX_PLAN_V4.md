@@ -57,9 +57,12 @@
   - 空目录 `-i` 只问 `remove directory`（顺序引擎打开并 `list()` 后判空；顶层 descend 移入 `remove_tree_seq`）；非空才 descend 询问，拒绝则父帧 blocked。
   - 验证：`rm_interactive` 18 passed（新增空目录单问、拒绝 descend 无父追问、拒绝文件仍问父目录、拒绝子目录不再问祖先、锁定文件仅 1 条错误）；`rm_diff_gitbash` 23 passed；clippy 干净。
   - 与 v3 的差异：v3 称“拒绝文件后 GNU 不再问祖先/退出 0”已被实测否定，故 `allow(File)==false` 不置 blocked。
-- [ ] **T2.4 PF-4 + FN-3 多根按卷元数据与 `across` 策略**：
-  - `Node` 记录所属根（或按卷分组）：`across` 仅对确认旋转介质关闭目录级并行（UNC/远程/可移动/未知默认开启）；`root_volume` 按根比较；`--one-file-system` 在多卷根下正确。
-  - 测试：多根同卷 junction/挂载判定单测；现有同卷用例与基准不回退。
+- [x] **T2.4 PF-4 + FN-3 多根按卷元数据与 `across` 策略**：
+  - 按 `(across, root_volume)` 将多根分组，各组独立 Walk/root_volume/across（同组共享线程池）：修复“只看首根”、多卷 `--one-file-system` 误判与不同介质调度错配。
+  - `win::is_solid` 改为 `dir_parallel_allowed`：仅 `seek_penalty()==Some(true)` 确认机械盘才关闭目录级并行；UNC/WSL/可移动/未知默认开启。
+  - 并行 links 跳过跨卷挂载点时置 `failed = true`，抑制祖先 `Directory not empty` 级联（与顺序 blocked 语义一致）。
+  - 验证：`--bin rrm` 55 passed（新增 `directory_parallel_is_disabled_only_for_confirmed_rotational_disks`）；`rm_links` 7、`rm_basic` 28、`rm_engine` 8 passed；clippy 干净。
+  - 未做/风险：本机未创建真实跨卷挂载点，`--one-file-system` 跨卷/多卷仅代码与单测路径验证；`mount_target_volume` 长路径查询（FN-4 后半）见 T4.4。
 - [ ] **T2.5 PF-3 + ENG-5 操作数分类/Top-level 句柄化（第一批）**：
   - 引入最小 `Target`/缓存，消除 `Mapped.base` 重复 absolute、目录外操作数的重复卷根检查；非交互顶层文件走单句柄 `Ex` 删除（失败保留安全回退）。
   - 验收：文件操作数 CREATE 次数显著下降（`-rf file` 从 5 次目标 ≤3，`-f file` 从 2 次目标 1）；测试全绿。
@@ -84,6 +87,7 @@
 - [ ] **T4.1 SEC-1 移除递归全路径回退**：句柄清只读 + 重试；`Arc::try_unwrap` 失败不 `delete_dir(&path)`；需专项测试。
 - [ ] **T4.2 SEC-2 顶层祖先 TOCTOU**：提权时最终路径比对或文档威胁模型。
 - [ ] **T4.3 PF-7 Node 懒路径/槽位复用、PF-8 调速对照、PF-9 流式枚举、SEC-8 备份语义**：实验/条件项，至少记录复现方法与不做理由。
+- [ ] **T4.4 FN-4 后半：`mount_target_volume` 长路径/verbatim 查询**：改用 `\\?\` 候选或句柄解析挂载目标，失败时 fail-closed（跳过并提示）；需跨卷 junction 门控测试验证。
 
 ## 2. 决策与验证记录
 

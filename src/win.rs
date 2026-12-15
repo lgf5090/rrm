@@ -1032,28 +1032,34 @@ pub fn is_other_volume_mount(link: &Path, tag: u32, root_volume: Option<&str>) -
     }
 }
 
-/// 每个卷是否“无寻道代价”（SSD）。只问一次，硬件属性在进程内不变。
-static SOLID: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+/// 每个卷的寻道代价（`Some(true)`=机械盘，`Some(false)`=SSD，`None`=未知/读不到）。
+/// 只问一次，硬件属性在进程内不变。
+static SEEK_PENALTY_CACHE: Mutex<Vec<(String, Option<bool>)>> = Mutex::new(Vec::new());
 
-/// 路径所在卷是 SSD（读不到就当作机械盘，保守处理）。
-pub fn is_solid(path: &Path) -> bool {
+fn parallel_allowed_from_penalty(penalty: Option<bool>) -> bool {
+    penalty != Some(true)
+}
+
+/// 是否允许 helper 线程并发领取这个卷上的目录任务。
+///
+/// 只有**确认是旋转介质**（`seek_penalty == Some(true)`）才关闭目录级并行；
+/// UNC/WSL/可移动/未知卷（`drive_root` 或卷信息取不到）都默认开启——
+/// 这些卷瓶颈通常是往返延迟而不是寻道，正是并行最有用处。
+pub fn dir_parallel_allowed(path: &Path) -> bool {
     let Some(root) = drive_root(path) else {
-        return false;
+        return true;
     };
-    if !fixed(&root) {
-        return false;
-    }
     let Some(volume) = volume_name(&root) else {
-        return false;
+        return true;
     };
     // 一次加锁查缓存；未命中时就地探测并写入（每卷只探一次）。
-    let mut cache = SOLID.lock().unwrap();
-    if let Some((_, solid)) = cache.iter().find(|(name, _)| name == &volume) {
-        return *solid;
+    let mut cache = SEEK_PENALTY_CACHE.lock().unwrap();
+    if let Some((_, penalty)) = cache.iter().find(|(name, _)| name == &volume) {
+        return parallel_allowed_from_penalty(*penalty);
     }
-    let solid = seek_penalty(&volume) == Some(false);
-    cache.push((volume, solid));
-    solid
+    let penalty = seek_penalty(&volume);
+    cache.push((volume, penalty));
+    parallel_allowed_from_penalty(penalty)
 }
 
 /// 驱动报告的寻道代价；读不到（多盘卷、老驱动）返回 None。
@@ -1580,5 +1586,12 @@ mod tests {
         assert_eq!(relative_name_len(&[0u16; 255]).unwrap(), 510);
         let err = relative_name_len(&vec![b'a' as u16; 32768]).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(206));
+    }
+
+    #[test]
+    fn directory_parallel_is_disabled_only_for_confirmed_rotational_disks() {
+        assert!(!parallel_allowed_from_penalty(Some(true)));
+        assert!(parallel_allowed_from_penalty(Some(false)));
+        assert!(parallel_allowed_from_penalty(None));
     }
 }

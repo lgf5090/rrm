@@ -56,7 +56,7 @@ impl ItemKind {
 pub struct Plan {
     /// 线程上限；实际并发由 [`pace_of`] 在这个上限内自适应。
     pub threads: usize,
-    /// 不跨文件系统：递归时跳过链接与挂载点。
+    /// `--one-file-system`：递归时跳过挂到其他卷的目录挂载点（同卷链接只删链接本身）。
     pub one_file_system: bool,
     /// 不打印进度行。
     pub quiet: bool,
@@ -268,20 +268,73 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
     remove_trees(std::slice::from_ref(&path.to_path_buf()), plan)
 }
 
-/// 并行删除多棵树（多个递归目录操作数合并成一次遍历，共用线程池）。
+/// 并行删除多棵树。按“目录级并行策略 + 起始卷”分组：同组共享一次线程池与自适应，
+/// 不同介质/不同卷各自用自己的 `across` 与 `root_volume`（多根修复）。
 pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
-    let mut report = Report::default();
-    let mut nodes: Vec<Node> = Vec::new();
-    let mut folders: Vec<usize> = Vec::new();
+    struct Group {
+        across: bool,
+        volume: Option<String>,
+        tops: Vec<PathBuf>,
+    }
+    let mut groups: Vec<Group> = Vec::new();
     for path in roots {
         // 整棵树都用 `\\?\` 路径：长路径、行尾点/空格这类名字才删得掉。
         let top = win::verbatim(path).unwrap_or_else(|_| path.clone());
+        let across = win::dir_parallel_allowed(&top);
+        let volume = plan
+            .one_file_system
+            .then(|| win::volume_name_of_root(&top))
+            .flatten();
+        let found = groups.iter_mut().find(|group| {
+            group.across == across
+                && match (&group.volume, &volume) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        match found {
+            Some(group) => group.tops.push(top),
+            None => groups.push(Group {
+                across,
+                volume,
+                tops: vec![top],
+            }),
+        }
+    }
+
+    let mut report = Report::default();
+    for group in groups {
+        let mut part = remove_trees_group(&group.tops, plan, group.across, group.volume);
+        report.removed += part.removed;
+        report.bytes += part.bytes;
+        report.failed.append(&mut part.failed);
+        if part.cancelled {
+            report.cancelled = true;
+            break;
+        }
+    }
+    report.failed.sort_by(|a, b| a.0.cmp(&b.0));
+    report
+}
+
+/// 删除同一调度分组内的多棵树（调用方已确认这些起始路径是绝对 `\\?\` 形式）。
+fn remove_trees_group(
+    tops: &[PathBuf],
+    plan: &Plan,
+    across: bool,
+    root_volume: Option<String>,
+) -> Report {
+    let mut report = Report::default();
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut folders: Vec<usize> = Vec::new();
+    for top in tops {
         // 顶层目录先打开：整棵树都按“父句柄 + 名字”操作，S-2 不再依赖全路径回退。
-        match win::open_top_dir(&top) {
+        match win::open_top_dir(top) {
             Ok(dir) => {
                 folders.push(nodes.len());
                 nodes.push(Node {
-                    path: top,
+                    path: top.clone(),
                     name: None,
                     parent_dir: None,
                     dir: Some(Arc::new(dir)),
@@ -290,7 +343,7 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
                     failed: false,
                 });
             }
-            Err(e) => report.failed.push((win::plain(&top), e)),
+            Err(e) => report.failed.push((win::plain(top), e)),
         }
     }
     if nodes.is_empty() {
@@ -324,15 +377,6 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
         });
 
     let pace = Pace::new();
-    let across = nodes.first().is_some_and(|node| win::is_solid(&node.path));
-    let root_volume = plan
-        .one_file_system
-        .then(|| {
-            nodes
-                .first()
-                .and_then(|node| win::volume_name_of_root(&node.path))
-        })
-        .flatten();
     let walk = Walk {
         queue: Mutex::new(Queue {
             nodes,
@@ -378,7 +422,6 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
 
     let queue = walk.queue.into_inner().unwrap();
     report.failed.extend(queue.failed);
-    report.failed.sort_by(|a, b| a.0.cmp(&b.0));
     report.cancelled = queue.cancelled;
     report.removed = progress.removed.load(Ordering::Relaxed);
     report.bytes = progress.bytes.load(Ordering::Relaxed);
@@ -574,6 +617,8 @@ impl Walk<'_> {
                         crate::prog(),
                         crate::quote(&win::plain(&full).to_string_lossy())
                     );
+                    // 有意保留的挂载点：抑制祖先目录的 Directory not empty 级联报错。
+                    failed = true;
                     continue;
                 }
             }
