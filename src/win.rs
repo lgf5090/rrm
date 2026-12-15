@@ -188,6 +188,8 @@ unsafe extern "system" {
         kernel: *mut FileTime,
         user: *mut FileTime,
     ) -> i32;
+    #[cfg(test)]
+    fn QueryDosDeviceW(device: *const u16, target: *mut u16, max: u32) -> u32;
 }
 
 #[link(name = "ntdll")]
@@ -318,6 +320,65 @@ pub fn drive_root(path: &Path) -> Option<PathBuf> {
         },
         _ => None,
     }
+}
+
+/// 打开 `path`（不跟随重解析点）并返回 `GetFinalPathNameByHandleW(VOLUME_NAME_NONE)`。
+/// 卷根的返回值就是 `"\"`；失败返回 None。
+pub fn final_path_no_volume(path: &Path) -> Option<PathBuf> {
+    let name = wide(path);
+    // SAFETY: name 以 0 结尾；0 访问权限 + BACKUP_SEMANTICS 可打开目录读取属性。
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID {
+        return None;
+    }
+    let mut buffer = vec![0u16; 1024];
+    // SAFETY: 句柄在借用期间有效；buffer 可写且长度一同传入。
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            VOLUME_NAME_NONE,
+        )
+    } as usize;
+    // SAFETY: handle 由本函数打开，只关闭一次。
+    unsafe { CloseHandle(handle) };
+    if len == 0 || len >= buffer.len() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buffer[..len])))
+}
+
+/// `C:\` → `\Device\HarddiskVolumeN`（仅测试用：构造 `\\?\GLOBALROOT\...` 形式的卷路径）。
+#[cfg(test)]
+pub fn volume_device_path(root: &Path) -> Option<String> {
+    let mut device: Vec<u16> = root.as_os_str().encode_wide().collect();
+    while device.last() == Some(&(b'\\' as u16)) {
+        device.pop();
+    }
+    if device.is_empty() {
+        return None;
+    }
+    device.push(0);
+    let mut buffer = vec![0u16; 512];
+    // SAFETY: device 以 0 结尾；buffer 可写且长度一同传入。
+    let len = unsafe { QueryDosDeviceW(device.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&buffer[..len]);
+    let text = text.trim_end_matches('\0');
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// 列出 `dir`（应是 verbatim 路径）。空文件夹返回空列表。

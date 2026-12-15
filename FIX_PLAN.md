@@ -147,7 +147,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T0.3 行为探针脚本 `scripts/probe.py` | 0 | P1 | — | `[x]` | 1h | 0.5h | | 2026-12-15 | chore(scripts): 基准/探针脚本与工具链基线 | 支持观察/`--check` 两种模式 |
 | T1.1 重写 `. / ..` 护栏（S-1） | 1 | P0 | T0.1 | `[x]` | 2h | 1h | | 2026-12-15 | fix(guard): 按 Win32 归一化规则拒绝 . / .. 的全部等价写法 | 7 种写法 + 纵深防御 |
 | T1.2 S-2 止血：限定回退条件 | 1 | P0 | T0.1 | `[x]` | 1h | 0.5h | | 2026-12-15 | fix(purge): 仅在相对删除走不通时回退全路径（S-2 止血） | 新增 may_fallback_to_path 单测 |
-| T1.3 卷根判断改用最终路径（S-3） | 1 | P0 | T0.1 | `[ ]` | 1.5h | | | | | |
+| T1.3 卷根判断改用最终路径（S-3） | 1 | P0 | T0.1 | `[x]` | 1.5h | 1h | | 2026-12-15 | fix(guard): 卷根判断改用 GetFinalPathNameByHandleW（S-3） | GLOBALROOT 实测被拒 |
 | T1.4 Ctrl+C 全路径生效 + 退出码 130 + help（F-2） | 1 | P0 | T0.1 | `[ ]` | 1.5h | | | | | |
 | T1.5 `-d --recycle` 空目录检查（F-3） | 1 | P1 | T0.1 | `[ ]` | 0.5h | | | | | |
 | T1.6 `-f` 映射失败静默 + 错误文案去重（F-5） | 1 | P1 | T0.1 | `[ ]` | 0.5h | | | | | |
@@ -300,7 +300,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **新增测试**：单测 `may_fallback_to_path`（PermissionDenied→true，raw 50/87→true，NotFound/32→false）。
 - **进度记录**：2026-12-15 完成。新增 `may_fallback_to_path`（PermissionDenied / raw 50 / raw 87），并行 `remove()` 与顺序 `remove_tree_seq` 的 `.or_else` 均改为仅在满足条件时回退全路径；新增单测 `only_relative_path_failures_fall_back_to_full_path_delete`。`cargo test` 102 passed，clippy 干净。
 
-### T1.3 卷根判断改用最终路径（S-3） `[ ]`
+### T1.3 卷根判断改用最终路径（S-3） `[x]`
 
 - **优先级/预计/依赖**：P0 / 1.5h / T0.1 ｜ **对应报告**：S-3
 - **涉及位置**：`src/main.rs:382-384`、`src/win.rs`（新增函数 + `#[link(name="kernel32")]` 已有 `CreateFileW`/`GetFinalPathNameByHandleW`/`CloseHandle`）
@@ -342,7 +342,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **新增测试**：
   - 单测 `is_volume_root`：`C:\`、`\\?\C:\` 为 true；`C:\dir` 为 false（纯内存，不删）。
   - 集成（`rm_guards.rs`）：用 `QueryDosDeviceW("C:")`（在 win.rs 加 `pub fn volume_device_path(root: &Path) -> Option<String>`）拼出 `\\?\GLOBALROOT{dev}\`，跑 `rrm -r --preserve-root <该路径>`，断言拒绝且未删除（拒绝路径天然无害）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`win.rs` 新增 `final_path_no_volume`（`CreateFileW(0, BACKUP_SEMANTICS|OPEN_REPARSE_POINT)` + `GetFinalPathNameByHandleW(VOLUME_NAME_NONE)`）与测试用 `volume_device_path`（`QueryDosDeviceW`，`#[cfg(test)]`）；`is_volume_root` 在 `parent().is_none()` 之后用最终路径 == `"\\"` 判定。新增单测 `a_globalroot_device_volume_is_recognized_as_a_volume_root` 与集成测试 `preserve_root_refuses_a_globalroot_device_volume`（`-ri` + 回答 n，安全）。`cargo test` 104 passed，clippy 干净。
 
 ### T1.4 Ctrl+C 全路径生效 + 退出码 130 + help（F-2） `[ ]`
 

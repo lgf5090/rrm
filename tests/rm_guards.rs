@@ -139,3 +139,27 @@ fn a_verbatim_triple_dot_name_is_a_real_name() {
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert!(std::fs::symlink_metadata(&verbatim).is_err());
 }
+
+#[test]
+fn preserve_root_refuses_a_globalroot_device_volume() {
+    // 用 `-ri` + 回答 "n"：即使护栏失效也只会拒绝进入，不会真的删除卷根。
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryDosDeviceW(device: *const u16, target: *mut u16, max: u32) -> u32;
+    }
+    let dev: Vec<u16> = "C:".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; 512];
+    let len = unsafe { QueryDosDeviceW(dev.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 {
+        return;
+    }
+    let device = String::from_utf16_lossy(&buf[..len]).trim_end_matches('\0').to_owned();
+    let root = format!(r"\\?\GLOBALROOT{device}\");
+    let out = run(&["-ri", "--preserve-root", root.as_str()], Some("n\n"));
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    assert!(
+        out.stderr_has("it is dangerous to operate recursively"),
+        "{}",
+        out.stderr
+    );
+}

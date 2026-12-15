@@ -436,7 +436,13 @@ fn is_cwd_or_ancestor(path: &Path) -> bool {
 }
 
 fn is_volume_root(path: &Path) -> bool {
-    absolute(path).parent().is_none()
+    let abs = absolute(path);
+    if abs.parent().is_none() {
+        return true;
+    }
+    // 设备路径（\\?\GLOBALROOT\Device\HarddiskVolumeN 等）没有普通父目录语义：
+    // 卷根的 VOLUME_NAME_NONE 最终路径就是 "\"，任何写法都绕不过去。
+    win::final_path_no_volume(&abs).is_some_and(|final_path| final_path.as_os_str() == "\\")
 }
 
 #[cfg(test)]
@@ -480,6 +486,17 @@ mod tests {
         assert!(is_volume_root(Path::new(r"C:\")));
         assert!(is_volume_root(Path::new(r"\\?\C:\")));
         assert!(!is_volume_root(Path::new(r"C:\dir")));
+    }
+
+    #[test]
+    fn a_globalroot_device_volume_is_recognized_as_a_volume_root() {
+        let Some(device) = win::volume_device_path(Path::new(r"C:\")) else {
+            return;
+        };
+        let root = PathBuf::from(format!(r"\\?\GLOBALROOT{device}\"));
+        assert!(is_volume_root(&root), "{}", root.display());
+        let sub = PathBuf::from(format!(r"\\?\GLOBALROOT{device}\Windows"));
+        assert!(!is_volume_root(&sub), "{}", sub.display());
     }
 
     #[test]
