@@ -67,6 +67,8 @@ const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_ATTRIBUTE_TAG_INFO_CLASS: u32 = 9;
+/// 读取重解析点数据：`CTL_CODE(FILE_DEVICE_FILE_SYSTEM=9, 42, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)`。
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
 const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
 const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
 const STATUS_NO_SUCH_FILE: i32 = 0xC000_000F_u32 as i32;
@@ -1159,45 +1161,135 @@ pub fn volume_name_of_root(path: &Path) -> Option<String> {
     volume_name(&root)
 }
 
-/// 目录挂载点 `link` 指向的卷名（`GetVolumeNameForVolumeMountPointW` 对链接路径 + `\`）。
-/// 先试保留的 `\\?\` 形式（长路径/行尾点空格），再退回普通路径。
+/// 目录挂载点 `link` 指向的卷 GUID 名（`\\?\Volume{...}\`）。
+///
+/// 直接读重解析数据（`FSCTL_GET_REPARSE_POINT`）：`GetVolumeNameForVolumeMountPointW`
+/// 只认真正的卷挂载点，对普通目录 junction 一律返回 ERROR_INVALID_PARAMETER，
+/// 无法区分同卷与跨卷链接。重解析数据里的 SubstituteName 是 `\??\C:\...` 或
+/// `\??\Volume{...}\...`，据此解析目标卷；悬空 junction 也能读到。
 fn mount_target_volume(link: &Path) -> Option<String> {
-    let raw = link.to_string_lossy();
-    let plain = plain(link);
-    let plain_text = plain.to_string_lossy();
+    // 优先保留 verbatim 形式（长路径/行尾点空格），再退回普通路径。
+    let raw = link.to_string_lossy().into_owned();
+    let plain_path = plain(link);
+    let plain_text = plain_path.to_string_lossy().into_owned();
     let mut candidates: Vec<String> = Vec::new();
     if raw.starts_with(r"\\?\") {
-        candidates.push(raw.into_owned());
+        candidates.push(raw);
     }
-    candidates.push(plain_text.into_owned());
-    for mut text in candidates {
-        if !text.ends_with('\\') {
-            text.push('\\');
-        }
-        let name = wide_str(&text);
-        let mut volume = [0u16; 64];
-        // SAFETY: name 以 0 结尾；volume 是可写出参，长度一同传入。
-        let ok = unsafe {
-            GetVolumeNameForVolumeMountPointW(
-                name.as_ptr(),
-                volume.as_mut_ptr(),
-                volume.len() as u32,
-            )
-        };
-        if ok != 0 {
-            return Some(
-                String::from_utf16_lossy(&volume)
-                    .trim_end_matches('\0')
-                    .to_owned(),
-            );
+    candidates.push(plain_text);
+    for text in candidates {
+        if let Some(volume) = reparse_mount_target_volume(&text) {
+            return Some(volume);
         }
     }
     None
 }
 
+/// 打开 `text` 本身（不跟随重解析点），读它的挂载点重解析数据并解析目标卷。
+fn reparse_mount_target_volume(text: &str) -> Option<String> {
+    let name = wide_str(text);
+    // SAFETY: name 以 0 结尾；BACKUP_SEMANTICS 用于打开目录句柄，OPEN_REPARSE_POINT 拿链接本身。
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if handle == INVALID {
+        return None;
+    }
+    // 16 KiB、8 字节对齐的输出缓冲（METHOD_BUFFERED 由系统拷贝，对齐只是保险）。
+    let mut buffer = vec![0u64; 2048];
+    let mut returned = 0u32;
+    // SAFETY: handle 有效；输出缓冲长度以字节计（2048 * 8）。
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * 8) as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    // SAFETY: handle 由本函数打开，只关闭一次。
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: 成功时内核写入不超过缓冲容量，`returned` 是实际字节数。
+    let bytes =
+        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), returned as usize) };
+    mount_target_volume_from_reparse(bytes)
+}
+
+/// 从 `MOUNT_POINT` 重解析缓冲里取出 SubstituteName 并换算成目标卷 GUID 名。
+///
+/// 布局：8 字节头（tag + data length + reserved）、4 个 u16（sub/print 偏移与长度）、
+/// 随后从偏移 16 开始是 PathBuffer（挂载点结构没有 Flags 字段）。
+fn mount_target_volume_from_reparse(data: &[u8]) -> Option<String> {
+    if data.len() < 16 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    if tag != IO_REPARSE_TAG_MOUNT_POINT {
+        return None;
+    }
+    let data_len = u16::from_le_bytes([data[4], data[5]]) as usize;
+    let valid_end = 8usize.checked_add(data_len)?.min(data.len());
+    let sub_off = u16::from_le_bytes([data[8], data[9]]) as usize;
+    let sub_len = u16::from_le_bytes([data[10], data[11]]) as usize;
+    const PATH_BUFFER: usize = 16;
+    if sub_len == 0 || sub_len & 1 != 0 {
+        return None;
+    }
+    let start = PATH_BUFFER.checked_add(sub_off)?;
+    let end = start.checked_add(sub_len)?;
+    if end > valid_end {
+        return None;
+    }
+    let units: Vec<u16> = (start..end)
+        .step_by(2)
+        .map(|at| u16::from_le_bytes([data[at], data[at + 1]]))
+        .collect();
+    let substitute = String::from_utf16_lossy(&units);
+    volume_of_mount_substitute(&substitute)
+}
+
+/// `\??\C:\x` / `\??\Volume{GUID}\x` 这样的替代名 → 目标卷 GUID 名。
+fn volume_of_mount_substitute(name: &str) -> Option<String> {
+    let trimmed = name
+        .strip_prefix(r"\??\")
+        .or_else(|| name.strip_prefix(r"\\?\"))
+        .unwrap_or(name);
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Volume{"))
+    {
+        let close = trimmed.find('}')?;
+        let mut root = format!(r"\\?\{}", &trimmed[..=close]);
+        root.push('\\');
+        return Some(root);
+    }
+    // `X:\...`：拿盘符根卷的 GUID 名做比较。
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let root = format!("{}:\\", bytes[0] as char);
+        return volume_name(Path::new(&root));
+    }
+    None
+}
+
 /// `link` 是 MOUNT_POINT 且指向与起始卷不同的卷时返回 true（`--one-file-system` 跳过它）。
-/// 目录 symlink 不在此列；目标卷取不到时按链接本身删除（现有同卷目录 junction 的
-/// GetVolumeNameForVolumeMountPointW 通常返回失败，不能据此 fail-closed，否则会误保留）。
+/// 目录 symlink 不在此列；目标卷解析失败时按跨卷处理（fail-closed：宁可跳过并提示，
+/// 也不在 `--one-file-system` 下静默删掉无法确认归属的挂载点）。
 pub fn is_other_volume_mount(link: &Path, tag: u32, root_volume: Option<&str>) -> bool {
     if tag != IO_REPARSE_TAG_MOUNT_POINT {
         return false;
@@ -1207,7 +1299,7 @@ pub fn is_other_volume_mount(link: &Path, tag: u32, root_volume: Option<&str>) -
     };
     match mount_target_volume(link) {
         Some(target) => !target.eq_ignore_ascii_case(root),
-        None => false,
+        None => true,
     }
 }
 
@@ -1689,18 +1781,87 @@ mod tests {
             0xA000_000C,
             Some(r"\\?\Volume{00000000-0000-0000-0000-000000000000}")
         ));
-        // 目标是 MOUNT_POINT 但取不到目标卷（同卷目录 junction 常见）：按链接删除，不误跳过。
-        assert!(!is_other_volume_mount(
+        // MOUNT_POINT 但读不到重解析数据（路径不存在/无权限）：fail-closed，按跨卷跳过。
+        assert!(is_other_volume_mount(
             Path::new(r"C://nonexistent-rrm-link"),
             IO_REPARSE_TAG_MOUNT_POINT,
             Some(r"\\?\Volume{00000000-0000-0000-0000-000000000000}")
         ));
-        // 起始卷未知（如 UNC 根取不到卷名）：无法比较，同样不跳过。
+        // 起始卷未知（如 UNC 根取不到卷名）：无法比较，维持不跳过。
         assert!(!is_other_volume_mount(
             Path::new(r"C://nonexistent-rrm-link"),
             IO_REPARSE_TAG_MOUNT_POINT,
             None
         ));
+    }
+
+    fn mount_point_buffer(substitute: &str) -> Vec<u8> {
+        let units: Vec<u16> = substitute.encode_utf16().collect();
+        let sub_len = (units.len() * 2) as u16;
+        let mut data = Vec::new();
+        data.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        data.extend_from_slice(&(8u16 + sub_len).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        // MountPointReparseBuffer：4 个 u16，PathBuffer 从偏移 16 开始（没有 Flags）。
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&sub_len.to_le_bytes());
+        data.extend_from_slice(&sub_len.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        for unit in &units {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn mount_point_reparse_buffer_yields_target_volume() {
+        let guid = r"Volume{01234567-89ab-cdef-0123-456789abcdef}";
+        let buffer = mount_point_buffer(&format!(r"\??\{guid}\dir\sub"));
+        let target = mount_target_volume_from_reparse(&buffer).expect("volume target");
+        assert!(
+            target.eq_ignore_ascii_case(&format!(r"\\?\{guid}\")),
+            "{target}"
+        );
+        // 盘符形式的替代名解析到该盘卷 GUID。
+        let buffer = mount_point_buffer(r"\??\C:\some\dir");
+        let target = mount_target_volume_from_reparse(&buffer).expect("drive target");
+        assert!(
+            target.starts_with(r"\\?\Volume{"),
+            "unexpected volume name: {target}"
+        );
+        // 非 MOUNT_POINT tag 或截断缓冲不产生结果。
+        let mut wrong_tag = mount_point_buffer(r"\??\C:\x");
+        wrong_tag[0..4].copy_from_slice(&0xA000_000Cu32.to_le_bytes());
+        assert!(mount_target_volume_from_reparse(&wrong_tag).is_none());
+        assert!(mount_target_volume_from_reparse(&buffer[..12]).is_none());
+    }
+
+    #[test]
+    fn mount_target_volume_reads_a_same_volume_junction() {
+        let base = std::env::temp_dir().join(format!("rrm-win-mount-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("target");
+        let link = base.join("link");
+        fs::create_dir_all(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if made {
+            let found = mount_target_volume(&link).expect("junction reparse target");
+            let want = volume_name_of_root(&link).expect("volume name");
+            assert!(found.eq_ignore_ascii_case(&want), "{found} != {want}");
+            let _ = fs::remove_dir(&link);
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
