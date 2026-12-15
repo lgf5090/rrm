@@ -4,6 +4,7 @@
 //! 目录枚举用 `NtQueryDirectoryFile(FileFullDirectoryInformation)`，一次拿到名字、属性、
 //! 大小与重解析 tag：删除时不需要再对每个条目 stat，也没有 `FindFirstFileExW` 的包装开销。
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -656,9 +657,23 @@ impl Dir {
     }
 
     /// 列出这个目录里的条目（不跟随链接）。空目录返回空列表。
+    ///
+    /// 64 KiB 枚举缓冲按线程复用：每个目录都分配并清零一次是目录密集树的主要
+    /// 用户态固定开销（数千目录就是数百 MiB 的清零写入）。
     pub fn list(&self) -> io::Result<Vec<Child>> {
-        // 8 字节对齐的 64 KB 缓冲，足够放下绝大多数目录（单条最多 ~1 KB）。
-        let mut buffer = vec![0u64; 8192];
+        thread_local! {
+            static LIST_BUFFER: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+        }
+        LIST_BUFFER.with(|cell| {
+            let mut buffer = cell.borrow_mut();
+            if buffer.len() < 8192 {
+                buffer.resize(8192, 0);
+            }
+            self.list_with_buffer(&mut buffer)
+        })
+    }
+
+    fn list_with_buffer(&self, buffer: &mut [u64]) -> io::Result<Vec<Child>> {
         let buffer_bytes = (buffer.len() * 8) as u32;
         let mut out = Vec::new();
         let mut restart = 1u8;

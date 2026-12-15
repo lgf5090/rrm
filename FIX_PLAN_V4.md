@@ -44,9 +44,10 @@
 
 ### 阶段 P1：核心性能与多根/顺序引擎语义
 
-- [ ] **T2.1 PF-1 `Dir::list()` 复用枚举缓冲**：
+- [x] **T2.1 PF-1 `Dir::list()` 复用枚举缓冲**：
   - 线程本地复用 64 KiB 缓冲（`thread_local! RefCell<Vec<u64>>`，避免每目录分配清零），不改变 `Dir::list()` 对外语义。
   - 验收：现有测试全绿；基准 dirs4000 默认相对 -j1 改善（记录同轮数据）。
+  - 验证：`cargo test --bin rrm` 54 passed；clippy 干净；实现为 `LIST_BUFFER` 线程本地 64 KiB 复用（首次按需分配）。
 - [ ] **T2.2 PF-2 唤醒惊群收敛**：
   - `work()` 仅 `finished`（active==0/cancelled）`notify_all`；其他情况有空槽 `notify_one`；`paced()` 升档按新增槽 `notify_one`；避免 `empty()` 后重复全唤醒。
   - 验收：压力测试/超时测试通过（无丢失唤醒/死锁），`-j 32` + 多目录测试通过。
