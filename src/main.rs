@@ -106,8 +106,8 @@ fn remove_operand(
     batch: Option<&mut recycle::Batch>,
 ) -> u8 {
     // GNU rm 按“操作数原文”拒绝 '.' / '..'：绝对化会先把它们规范化掉，
-    // 必须在此之前看最后一段（`rm -rf .`、`rm -rf ..`、`rm -rf a/.` 都拒绝）。
-    if operand_ends_with_dot(&map.original) {
+    // 必须在此之前判断；Win32 归一化还会把 `...`、`. `、`C:` 等也解析成 '.' / '..'。
+    if refuses_dot(&map.original) {
         eprintln!(
             "rrm: refusing to remove '.' or '..' directory: skipping '{}'",
             map.original
@@ -115,6 +115,14 @@ fn remove_operand(
         return 1;
     }
     let path = absolute(&map.path);
+    // 纵深防御：相对写法的操作数绝对化后若正好落在当前目录或其祖先上，同样拒绝。
+    if is_relative_operand(&map.original) && is_cwd_or_ancestor(&path) {
+        eprintln!(
+            "rrm: refusing to remove '.' or '..' directory: skipping '{}'",
+            map.original
+        );
+        return 1;
+    }
     // 所有文件系统操作都走 `\\?\`：超过 MAX_PATH、行尾点/空格这类名字才操作得了；
     // 显示与写进 `$I` 的仍然是普通路径。
     let native = win::verbatim(&path).unwrap_or_else(|_| path.clone());
@@ -372,11 +380,59 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// `Path::components` 会把 `.` 抹掉，所以这里看操作数原文的最后一段。
-fn operand_ends_with_dot(text: &str) -> bool {
-    let trimmed = text.trim_end_matches(['\\', '/']);
-    let last = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
-    last == "." || last == ".."
+/// 操作数是否等价于 `.` 或 `..`（按 Win32 归一化规则判断，而不是只看原文）。
+///
+/// `GetFullPathNameW` 会剥掉每段末尾的 `.` 与空格：`...`、`. `、`.. ` 都会变成当前目录，
+/// 盘符相对写法 `C:` / `C:.` 是 C 盘当前目录、`C:..` 是它的父目录。这些都必须拒绝。
+fn refuses_dot(original: &str) -> bool {
+    if original.starts_with(r"\\?\") {
+        // verbatim 路径不归一化：只拒绝严格以 . / .. 结尾的路径段（`...` 是合法真实名字）。
+        let last = original.trim_end_matches('\\').rsplit('\\').next().unwrap_or("");
+        return last == "." || last == "..";
+    }
+    let trimmed = original.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return false; // 裸 "/" 由 paths::map 报错
+    }
+    let bytes = trimmed.as_bytes();
+    // X:\ 是卷根（交给 preserve-root）；单独的 X: 是盘符相对路径（= 该盘当前目录），拒绝。
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return trimmed.len() == original.len();
+    }
+    let last = trimmed.rsplit(['\\', '/', ':']).next().unwrap_or("");
+    // Win32 会剥掉每段末尾的 '.' 和 ' '：剥完为空 ⇒ 实际就是 '.' 或 '..'。
+    last.trim_end_matches(['.', ' ']).is_empty()
+}
+
+/// 相对写法（不带根、不带盘符）的操作数。
+fn is_relative_operand(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if text.starts_with('/') || text.starts_with('\\') {
+        return false;
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    true
+}
+
+/// `path` 是否就是当前目录或当前目录的祖先（Windows 路径大小写不敏感）。
+fn is_cwd_or_ancestor(path: &Path) -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    let path = norm(path);
+    let cwd = norm(&cwd);
+    if path == cwd {
+        return true;
+    }
+    cwd.len() > path.len() && cwd.starts_with(&path) && cwd.as_bytes().get(path.len()) == Some(&b'\\')
 }
 
 fn is_volume_root(path: &Path) -> bool {
@@ -389,16 +445,34 @@ mod tests {
 
     #[test]
     fn dot_and_dotdot_are_recognized_from_the_operand_text() {
-        assert!(operand_ends_with_dot("."));
-        assert!(operand_ends_with_dot(".."));
-        assert!(operand_ends_with_dot("./"));
-        assert!(operand_ends_with_dot(r"C:\a\."));
-        assert!(operand_ends_with_dot(r"C:\a\.."));
-        assert!(operand_ends_with_dot("/c/a/.."));
-        assert!(!operand_ends_with_dot(r"C:\a"));
-        assert!(!operand_ends_with_dot(r"C:\"));
-        assert!(!operand_ends_with_dot("dir/"));
-        assert!(!operand_ends_with_dot("..."));
+        assert!(refuses_dot("."));
+        assert!(refuses_dot(".."));
+        assert!(refuses_dot("./"));
+        assert!(refuses_dot(r"C:\a\."));
+        assert!(refuses_dot(r"C:\a\.."));
+        assert!(refuses_dot("/c/a/.."));
+        assert!(!refuses_dot(r"C:\a"));
+        assert!(!refuses_dot(r"C:\"));
+        assert!(!refuses_dot("dir/"));
+    }
+
+    #[test]
+    fn win32_normalized_dot_forms_are_refused() {
+        for text in [
+            "...", "....", ". ", ".. ", "C:", "C:.", "C:..", "C:\\a\\. ",
+        ] {
+            assert!(refuses_dot(text), "{text:?} 应被拒绝");
+        }
+        // 卷根交给 preserve-root；普通名字、带尾点的普通名字放行；verbatim 下 `...` 是真实名字。
+        for text in [
+            r"C:\", "C:/", "a", "foo.", "foo ", "C:dir", r"C:..\foo", r"\\?\C:\a\...",
+        ] {
+            assert!(!refuses_dot(text), "{text:?} 不应被拒绝");
+        }
+        assert!(refuses_dot(r"\\?\C:\a\."));
+        assert!(refuses_dot(r"\\?\C:\a\.."));
+        assert!(!refuses_dot("/"));
+        assert!(!refuses_dot("//"));
     }
 
     #[test]

@@ -99,3 +99,43 @@ fn no_operands_and_force_is_silent() {
     assert_eq!(out.status, 0);
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
 }
+
+#[test]
+fn win32_normalized_dot_forms_are_refused() {
+    // `...`、`. `、`.. ` 会被 GetFullPathNameW 解析成当前目录；`C:`/`C:.` 是当前目录、`C:..` 是父目录。
+    let sb = Sandbox::new("dot-variants");
+    sb.file("keep.txt", "keep");
+    for operand in ["...", "....", ". ", ".. ", "C:", "C:.", "C:.."] {
+        let out = run_in(Some(&sb.root), &["-r", "--", operand], None);
+        assert_eq!(out.status, 1, "{operand}: {}", out.stderr);
+        assert!(
+            out.stderr_has("refusing to remove '.' or '..' directory"),
+            "{operand}: {}",
+            out.stderr
+        );
+        assert!(sb.exists("keep.txt"), "{operand} 不该删掉任何东西");
+    }
+}
+
+#[test]
+fn a_drive_root_is_still_handled_by_preserve_root() {
+    let out = run(&["-r", r"C:\"], None);
+    assert_eq!(out.status, 1);
+    assert!(
+        out.stderr_has(r"it is dangerous to operate recursively on 'C:\'"),
+        "{}",
+        out.stderr
+    );
+    assert!(!out.stderr_has("refusing to remove '.' or '..'"), "{}", out.stderr);
+}
+
+#[test]
+fn a_verbatim_triple_dot_name_is_a_real_name() {
+    // verbatim 路径不归一化：`\\?\...\...` 是一个可以真实存在并删除的名字。
+    let sb = Sandbox::new("verbatim-dots");
+    let verbatim = format!(r"\\?\{}\...", sb.root.display());
+    std::fs::write(&verbatim, "x").unwrap();
+    let out = run(&["-f", verbatim.as_str()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(std::fs::symlink_metadata(&verbatim).is_err());
+}

@@ -145,7 +145,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T0.1 恢复 Rust 工具链并跑通基线测试 | 0 | P0 | — | `[x]` | 0.5h | 1.5h | | 2026-12-15 | chore(scripts): 基准/探针脚本与工具链基线 | 工具链损坏，重装 stable（rustc 1.100.1）；97 测试全绿 |
 | T0.2 基准脚本 `scripts/bench.py` | 0 | P0 | — | `[x]` | 2h | 0.5h | | 2026-12-15 | chore(scripts): 基准/探针脚本与工具链基线 | `--quick` 基线已存 bench-results/ |
 | T0.3 行为探针脚本 `scripts/probe.py` | 0 | P1 | — | `[x]` | 1h | 0.5h | | 2026-12-15 | chore(scripts): 基准/探针脚本与工具链基线 | 支持观察/`--check` 两种模式 |
-| T1.1 重写 `. / ..` 护栏（S-1） | 1 | P0 | T0.1 | `[ ]` | 2h | | | | | 高危 |
+| T1.1 重写 `. / ..` 护栏（S-1） | 1 | P0 | T0.1 | `[x]` | 2h | 1h | | 2026-12-15 | fix(guard): 按 Win32 归一化规则拒绝 . / .. 的全部等价写法 | 7 种写法 + 纵深防御 |
 | T1.2 S-2 止血：限定回退条件 | 1 | P0 | T0.1 | `[ ]` | 1h | | | | | 高危 |
 | T1.3 卷根判断改用最终路径（S-3） | 1 | P0 | T0.1 | `[ ]` | 1.5h | | | | | |
 | T1.4 Ctrl+C 全路径生效 + 退出码 130 + help（F-2） | 1 | P0 | T0.1 | `[ ]` | 1.5h | | | | | |
@@ -222,7 +222,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 
 ## 5. 阶段 1 任务卡（止血）
 
-### T1.1 重写 `. / ..` 护栏（S-1） `[ ]`
+### T1.1 重写 `. / ..` 护栏（S-1） `[x]`
 
 - **优先级/预计/依赖**：P0 / 2h / T0.1 ｜ **对应报告**：S-1
 - **涉及位置**：`src/main.rs:110`（调用点）、`src/main.rs:376-380`（`operand_ends_with_dot` 及单测 391-402）
@@ -270,7 +270,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **新增测试**：
   - `main.rs` 单测：上述 7 种为 true；`C:\`、`C:/`、`a`、`foo.`、`foo `、`C:dir`、`C:..\foo`、`\\?\C:\dir\...` 为 false；`\\?\C:\dir\.` 为 true。
   - `tests/rm_guards.rs`：对 7 种写法在沙盒 cwd 下跑 `rrm -r -- <op>`，断言退出 1、文案、`keep.txt` 仍在；新增 verbatim `...` 文件删除用例。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`operand_ends_with_dot` 替换为 `refuses_dot`（含 verbatim 分支、盘符根放行、盘符相对拒绝），并加第二层 `is_relative_operand` + `is_cwd_or_ancestor` 纵深防御；单测 10 个断言、集成测试 `win32_normalized_dot_forms_are_refused` / `a_drive_root_is_still_handled_by_preserve_root` / `a_verbatim_triple_dot_name_is_a_real_name` 通过。`cargo test` 101 passed（26 单测 + 75 集成），`cargo clippy` 干净。
 
 ### T1.2 S-2 止血：限定全路径回退条件 `[ ]`
 
