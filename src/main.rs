@@ -10,8 +10,8 @@ mod win;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 use cli::{Interactive, Options, PreserveRoot};
@@ -127,9 +127,7 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
         let check_mounts = options.preserve_root == PreserveRoot::All;
         let mut kept = Vec::new();
         for entry in mapped {
-            if is_volume_root(&entry.path)
-                || (check_mounts && is_mount_point(&entry.path))
-            {
+            if is_volume_root(&entry.path) || (check_mounts && is_mount_point(&entry.path)) {
                 eprintln!(
                     "{}: it is dangerous to operate recursively on {}",
                     prog(),
@@ -162,7 +160,9 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
         }
     }
 
-    let mut batch = options.recycle.then(|| recycle::Batch::new(options.verbose));
+    let mut batch = options
+        .recycle
+        .then(|| recycle::Batch::new(options.verbose));
     let mut cancelled = false;
     // 脚本里的 `-r/-rf` 且无 `-v`：连续的递归目录操作数合并成一次多根遍历，共用线程池。
     let fast = options.recursive
@@ -276,11 +276,7 @@ fn fast_dir_root(map: &Mapped, options: &Options) -> Option<PathBuf> {
     Some(path)
 }
 
-fn remove_operand(
-    map: &Mapped,
-    options: &Options,
-    batch: Option<&mut recycle::Batch>,
-) -> u8 {
+fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::Batch>) -> u8 {
     // GNU rm 按“操作数原文”拒绝 '.' / '..'：绝对化会先把它们规范化掉，
     // 必须在此之前判断；Win32 归一化还会把 `...`、`. `、`C:` 等也解析成 '.' / '..'。
     if refuses_dot(&map.display) {
@@ -427,8 +423,8 @@ fn remove_operand(
 /// 递归删除一棵树：能确定不需要询问时走并行引擎，否则顺序遍历以便逐项询问/输出。
 fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options) -> u8 {
     // 脚本（stdin 不是终端）里即使没加 -f，只读项也不会触发询问；没有 -i/-v 就能走并行引擎。
-    let needs_prompt = options.interactive == Interactive::Always
-        || (!options.force && stdin_is_terminal());
+    let needs_prompt =
+        options.interactive == Interactive::Always || (!options.force && stdin_is_terminal());
     let fast = !needs_prompt && !options.verbose;
     if fast {
         let plan = purge::Plan {
@@ -466,12 +462,7 @@ fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options) -> u8 {
     }
 }
 
-fn recycle_one(
-    map: &Mapped,
-    path: &Path,
-    batch: &mut recycle::Batch,
-    options: &Options,
-) -> u8 {
+fn recycle_one(map: &Mapped, path: &Path, batch: &mut recycle::Batch, options: &Options) -> u8 {
     match batch.recycle(path) {
         Ok(_) => {
             if options.verbose {
@@ -554,7 +545,11 @@ fn allow(map: &Mapped, kind: ItemKind, path: &Path, attrs: u32, options: &Option
     let write_protected =
         !options.force && kind != ItemKind::Dir && attrs & win::ATTR_READONLY != 0;
     if options.interactive == Interactive::Always || (write_protected && stdin_is_terminal()) {
-        let prefix = if write_protected { "write-protected " } else { "" };
+        let prefix = if write_protected {
+            "write-protected "
+        } else {
+            ""
+        };
         return ask(&format!(
             "remove {prefix}{what} {}? ",
             quote(&map.show(path))
@@ -631,7 +626,11 @@ fn dir_is_empty(native: &Path) -> io::Result<bool> {
 fn refuses_dot(original: &str) -> bool {
     if original.starts_with(r"\\?\") {
         // verbatim 路径不归一化：只拒绝严格以 . / .. 结尾的路径段（`...` 是合法真实名字）。
-        let last = original.trim_end_matches('\\').rsplit('\\').next().unwrap_or("");
+        let last = original
+            .trim_end_matches('\\')
+            .rsplit('\\')
+            .next()
+            .unwrap_or("");
         return last == "." || last == "..";
     }
     let trimmed = original.trim_end_matches(['\\', '/']);
@@ -676,7 +675,9 @@ fn is_cwd_or_ancestor(path: &Path) -> bool {
     if path == cwd {
         return true;
     }
-    cwd.len() > path.len() && cwd.starts_with(&path) && cwd.as_bytes().get(path.len()) == Some(&b'\\')
+    cwd.len() > path.len()
+        && cwd.starts_with(&path)
+        && cwd.as_bytes().get(path.len()) == Some(&b'\\')
 }
 
 /// `path` 是不是挂载点目录（自身所在卷与父目录不同，如 `C://mnt` 上挂了别的卷）。
@@ -720,14 +721,19 @@ mod tests {
 
     #[test]
     fn win32_normalized_dot_forms_are_refused() {
-        for text in [
-            "...", "....", ". ", ".. ", "C:", "C:.", "C:..", "C:\\a\\. ",
-        ] {
+        for text in ["...", "....", ". ", ".. ", "C:", "C:.", "C:..", "C:\\a\\. "] {
             assert!(refuses_dot(text), "{text:?} 应被拒绝");
         }
         // 卷根交给 preserve-root；普通名字、带尾点的普通名字放行；verbatim 下 `...` 是真实名字。
         for text in [
-            r"C:\", "C:/", "a", "foo.", "foo ", "C:dir", r"C:..\foo", r"\\?\C:\a\...",
+            r"C:\",
+            "C:/",
+            "a",
+            "foo.",
+            "foo ",
+            "C:dir",
+            r"C:..\foo",
+            r"\\?\C:\a\...",
         ] {
             assert!(!refuses_dot(text), "{text:?} 不应被拒绝");
         }

@@ -241,7 +241,10 @@ fn read_only_files_inside_a_tree_do_not_block_a_scripted_recursive_delete() {
     let frozen = sb.file("d/frozen.txt", "f");
     sb.read_only(&frozen);
 
-    let out = run(&["-r", sb.path("d").to_string_lossy().as_ref()], Some("n\n"));
+    let out = run(
+        &["-r", sb.path("d").to_string_lossy().as_ref()],
+        Some("n\n"),
+    );
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert!(!sb.exists("d"));
 }
@@ -265,7 +268,11 @@ fn unknown_options_are_rejected() {
 
     let out = run(&["--nope"], None);
     assert_eq!(out.status, 1);
-    assert!(out.stderr_has("unrecognized option '--nope'"), "{}", out.stderr);
+    assert!(
+        out.stderr_has("unrecognized option '--nope'"),
+        "{}",
+        out.stderr
+    );
 }
 
 #[test]
@@ -274,7 +281,11 @@ fn help_and_version_go_to_stdout() {
     assert_eq!(out.status, 0);
     assert!(out.stdout_has("用法: rrm"), "{}", out.stdout);
     assert!(out.stdout_has("--recursive"), "{}", out.stdout);
-    assert!(out.stdout_has("130"), "帮助应列出退出码 130: {}", out.stdout);
+    assert!(
+        out.stdout_has("130"),
+        "帮助应列出退出码 130: {}",
+        out.stdout
+    );
 
     let out = run(&["--version"], None);
     assert_eq!(out.status, 0);

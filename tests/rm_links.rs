@@ -58,7 +58,11 @@ fn one_file_system_still_removes_same_volume_junctions() {
     junction(&link, &target).unwrap();
 
     let out = run(
-        &["-rf", "--one-file-system", sb.path("d").to_string_lossy().as_ref()],
+        &[
+            "-rf",
+            "--one-file-system",
+            sb.path("d").to_string_lossy().as_ref(),
+        ],
         None,
     );
     assert_eq!(out.status, 0, "{}", out.stderr);

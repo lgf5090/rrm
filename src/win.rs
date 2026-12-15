@@ -226,7 +226,8 @@ fn load_system_proc(module: &str, symbol: &[u8]) -> usize {
 macro_rules! lazy_proc {
     ($module:literal, $symbol:literal, $ty:ty) => {{
         static PROC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let addr = *PROC.get_or_init(|| load_system_proc($module, concat!($symbol, "\0").as_bytes()));
+        let addr =
+            *PROC.get_or_init(|| load_system_proc($module, concat!($symbol, "\0").as_bytes()));
         if addr == 0 {
             None
         } else {
@@ -236,7 +237,8 @@ macro_rules! lazy_proc {
     }};
 }
 
-type ConvertSidFn = unsafe extern "system" fn(sid: *mut core::ffi::c_void, out: *mut *mut u16) -> i32;
+type ConvertSidFn =
+    unsafe extern "system" fn(sid: *mut core::ffi::c_void, out: *mut *mut u16) -> i32;
 type GetSecurityInfoFn = unsafe extern "system" fn(
     handle: isize,
     object_type: u32,
@@ -264,7 +266,8 @@ type GetTokenInformationFn = unsafe extern "system" fn(
     len: u32,
     needed: *mut u32,
 ) -> i32;
-type SHChangeNotifyFn = extern "system" fn(i32, u32, *const core::ffi::c_void, *const core::ffi::c_void);
+type SHChangeNotifyFn =
+    extern "system" fn(i32, u32, *const core::ffi::c_void, *const core::ffi::c_void);
 
 fn open_process_token() -> Option<OpenProcessTokenFn> {
     lazy_proc!("advapi32.dll", "OpenProcessToken", OpenProcessTokenFn)
@@ -436,7 +439,8 @@ pub fn volume_device_path(root: &Path) -> Option<String> {
     device.push(0);
     let mut buffer = vec![0u16; 512];
     // SAFETY: device 以 0 结尾；buffer 可写且长度一同传入。
-    let len = unsafe { QueryDosDeviceW(device.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    let len = unsafe { QueryDosDeviceW(device.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+        as usize;
     if len == 0 {
         return None;
     }
@@ -520,7 +524,11 @@ pub fn attribute_tag(path: &Path) -> io::Result<(u32, u32)> {
         return Err(io::Error::last_os_error());
     }
     let attrs = info[0];
-    let tag = if attrs & ATTR_REPARSE != 0 { info[1] } else { 0 };
+    let tag = if attrs & ATTR_REPARSE != 0 {
+        info[1]
+    } else {
+        0
+    };
     Ok((attrs, tag))
 }
 
@@ -687,8 +695,9 @@ impl Dir {
                     break;
                 }
                 // SAFETY: 名字在已写入的缓冲区内，按 u16 对齐（68 是 2 的倍数）。
-                let units =
-                    unsafe { std::slice::from_raw_parts(base.add(name_start).cast::<u16>(), name_len) };
+                let units = unsafe {
+                    std::slice::from_raw_parts(base.add(name_start).cast::<u16>(), name_len)
+                };
                 if !units.is_empty() && !is_dot(units) {
                     let attrs = info.file_attributes;
                     let is_dir = attrs & ATTR_DIRECTORY != 0;
@@ -925,7 +934,10 @@ pub fn fixed_ntfs(root: &Path) -> bool {
             fs_name.len() as u32,
         )
     };
-    ok != 0 && String::from_utf16_lossy(&fs_name).trim_end_matches('\0').eq_ignore_ascii_case("NTFS")
+    ok != 0
+        && String::from_utf16_lossy(&fs_name)
+            .trim_end_matches('\0')
+            .eq_ignore_ascii_case("NTFS")
 }
 
 /// `\\?\Volume{GUID}\`。
@@ -933,8 +945,14 @@ fn volume_name(root: &Path) -> Option<String> {
     let root = wide(root);
     let mut name = [0u16; 64];
     // SAFETY: root 以 0 结尾；name 是可写出参，长度一同传入。
-    let ok = unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) };
-    (ok != 0).then(|| String::from_utf16_lossy(&name).trim_end_matches('\0').to_owned())
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32)
+    };
+    (ok != 0).then(|| {
+        String::from_utf16_lossy(&name)
+            .trim_end_matches('\0')
+            .to_owned()
+    })
 }
 
 /// `path` 所在的卷挂载点路径（`GetVolumePathNameW`，如 `C://` 或 `C://mnt//`）。
@@ -943,9 +961,7 @@ pub fn volume_path_name(path: &Path) -> Option<String> {
     let name = wide(path);
     let mut buffer = vec![0u16; 512];
     // SAFETY: name 以 0 结尾；buffer 可写且长度正确。
-    let ok = unsafe {
-        GetVolumePathNameW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
-    };
+    let ok = unsafe { GetVolumePathNameW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
     if ok == 0 {
         return None;
     }
@@ -972,7 +988,11 @@ fn mount_target_volume(link: &Path) -> Option<String> {
     let ok = unsafe {
         GetVolumeNameForVolumeMountPointW(name.as_ptr(), volume.as_mut_ptr(), volume.len() as u32)
     };
-    (ok != 0).then(|| String::from_utf16_lossy(&volume).trim_end_matches('\0').to_owned())
+    (ok != 0).then(|| {
+        String::from_utf16_lossy(&volume)
+            .trim_end_matches('\0')
+            .to_owned()
+    })
 }
 
 /// `link` 是 MOUNT_POINT 且指向与起始卷不同的卷时返回 true（`--one-file-system` 跳过它）。
@@ -1072,13 +1092,7 @@ pub fn user_sid() -> Option<String> {
     let mut buffer = vec![0u8; len as usize];
     // SAFETY: buffer 至少 len 字节，按 TOKEN_USER 对齐（8 字节的缓冲由 u8 向量承载，下面按指针读）。
     let ok = unsafe {
-        get_token_information(
-            token,
-            TOKEN_USER,
-            buffer.as_mut_ptr().cast(),
-            len,
-            &mut len,
-        )
+        get_token_information(token, TOKEN_USER, buffer.as_mut_ptr().cast(), len, &mut len)
     };
     // SAFETY: token 由本函数打开，只关闭一次。
     unsafe { CloseHandle(token) };
@@ -1160,8 +1174,10 @@ fn owner_of(file: &fs::File) -> Option<String> {
 /// 不是链接、就在该位置、所有者为用户 / SYSTEM / Administrators。
 pub fn own_bin(root: &Path, sid: &str) -> Result<(PathBuf, fs::File), String> {
     let bin = root.join("$Recycle.Bin").join(sid);
-    let hold = hold_folder(&bin)
-        .ok_or_else(|| "回收站文件夹不存在或不可用（先在资源管理器里把任意文件删到回收站，让 Windows 建好它）".to_owned())?;
+    let hold = hold_folder(&bin).ok_or_else(|| {
+        "回收站文件夹不存在或不可用（先在资源管理器里把任意文件删到回收站，让 Windows 建好它）"
+            .to_owned()
+    })?;
     let owner = owner_of(&hold).ok_or_else(|| "读不到回收站文件夹的所有者".to_owned())?;
     const SYSTEM: &str = "S-1-5-18";
     const ADMINISTRATORS: &str = "S-1-5-32-544";
@@ -1286,11 +1302,13 @@ fn string_value(hive: isize, key: &str, value: &str) -> Option<String> {
 /// 两者在用户和机器两个位置都读，任一位置设置即视为受限。
 pub fn policy_allows() -> bool {
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
-    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().all(|hive| {
-        let off = dword(hive, KEY, "NoRecycleFiles").is_some_and(|v| v != 0);
-        let capped = dword(hive, KEY, "RecycleBinSize").is_some();
-        !(off || capped)
-    })
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .all(|hive| {
+            let off = dword(hive, KEY, "NoRecycleFiles").is_some_and(|v| v != 0);
+            let capped = dword(hive, KEY, "RecycleBinSize").is_some();
+            !(off || capped)
+        })
 }
 
 /// 删除时间，FILETIME（UTC，100 ns 自 1601 起）。
@@ -1317,7 +1335,12 @@ pub fn notify_updated(path: &Path) {
         return;
     };
     let path = wide(&plain(path));
-    notify(SHCNE_UPDATEDIR, SHCNF_PATHW, path.as_ptr().cast(), ptr::null());
+    notify(
+        SHCNE_UPDATEDIR,
+        SHCNF_PATHW,
+        path.as_ptr().cast(),
+        ptr::null(),
+    );
 }
 
 /// 让桌面的回收站图标按“非空”重画。这个函数只在 shell32 的导出表里（导入库没有），
@@ -1380,7 +1403,11 @@ pub fn process_cpu_time() -> std::time::Duration {
     }
     let ticks = |time: &FileTime| (u64::from(time.high) << 32) | u64::from(time.low);
     // FILETIME 的单位是 100 ns。
-    std::time::Duration::from_nanos(ticks(&kernel).saturating_add(ticks(&user)).saturating_mul(100))
+    std::time::Duration::from_nanos(
+        ticks(&kernel)
+            .saturating_add(ticks(&user))
+            .saturating_mul(100),
+    )
 }
 
 /// Ctrl+C 的标志：处理函数只置位，遍历在下一个条目之前收手，已经删掉的留在原处。

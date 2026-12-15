@@ -12,10 +12,7 @@ fn recycle_moves_a_file_and_writes_a_version2_record() {
     }
     let sb = Sandbox::new("recycle-live");
     let file = sb.file("recycle-me.txt", "hello");
-    let out = run(
-        &["--recycle", "-v", file.to_string_lossy().as_ref()],
-        None,
-    );
+    let out = run(&["--recycle", "-v", file.to_string_lossy().as_ref()], None);
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert!(
         out.stdout_has(&format!("recycled '{}'", file.display())),

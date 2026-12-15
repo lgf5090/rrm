@@ -92,10 +92,7 @@ fn a_tree_that_cannot_be_emptied_reports_and_keeps_going() {
         .open(&locked)
         .expect("open locked");
 
-    let out = run_with_timeout(
-        &["-rf", sb.path("d").to_string_lossy().as_ref()],
-        60,
-    );
+    let out = run_with_timeout(&["-rf", sb.path("d").to_string_lossy().as_ref()], 60);
     drop(handle);
 
     assert_eq!(out.status, 1, "{}", out.stderr);

@@ -18,10 +18,8 @@ pub struct Sandbox {
 impl Sandbox {
     pub fn new(tag: &str) -> Self {
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "rrm-test-{}-{unique}-{tag}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("rrm-test-{}-{unique}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         Self { root }
@@ -56,7 +54,11 @@ impl Sandbox {
     pub fn msys(&self, path: &Path) -> String {
         let text = path.to_string_lossy();
         let bytes = text.as_bytes();
-        format!("/{}{}", (bytes[0] as char).to_ascii_lowercase(), text[2..].replace('\\', "/"))
+        format!(
+            "/{}{}",
+            (bytes[0] as char).to_ascii_lowercase(),
+            text[2..].replace('\\', "/")
+        )
     }
 
     /// 绝对路径的 WSL 挂载写法（`/mnt/c/dir/x`）。
@@ -235,5 +237,7 @@ pub fn junction(link: &Path, target: &Path) -> Result<(), String> {
 
 /// 目录是否为空（只看真实条目，不跟随链接）。
 pub fn is_empty_dir(path: &Path) -> bool {
-    fs::read_dir(path).map(|mut it| it.next().is_none()).unwrap_or(false)
+    fs::read_dir(path)
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false)
 }

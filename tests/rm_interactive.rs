@@ -36,11 +36,7 @@ fn i_asks_before_descending_into_a_directory() {
 
     // 拒绝进入：整个目录留下。
     let out = run(&["-i", "-r", dir.to_string_lossy().as_ref()], Some("n\n"));
-    assert!(
-        out.stderr_has("descend into directory"),
-        "{}",
-        out.stderr
-    );
+    assert!(out.stderr_has("descend into directory"), "{}", out.stderr);
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert!(file.exists() && dir.exists());
 
@@ -94,7 +90,11 @@ fn interactive_once_counts_unmappable_operands_too() {
 
     let out = run(&args, Some("n\n"));
     assert!(out.stderr_has("remove 4 arguments"), "{}", out.stderr);
-    assert_eq!(out.status, 1, "不可映射的操作数仍应计为失败: {}", out.stderr);
+    assert_eq!(
+        out.status, 1,
+        "不可映射的操作数仍应计为失败: {}",
+        out.stderr
+    );
     assert!(files.iter().all(|f| f.exists()), "拒绝后一个都不该删");
 }
 
@@ -122,7 +122,10 @@ fn the_last_of_f_and_i_decides() {
     assert!(!file.exists(), "-f 在后：不问，直接删");
 
     let second = sb.file("b.txt", "x");
-    let out = run(&["-f", "-i", second.to_string_lossy().as_ref()], Some("n\n"));
+    let out = run(
+        &["-f", "-i", second.to_string_lossy().as_ref()],
+        Some("n\n"),
+    );
     assert!(out.stderr_has("remove regular file"), "{}", out.stderr);
     assert!(second.exists(), "-i 在后：问，拒绝后保留");
 }
@@ -132,10 +135,7 @@ fn interactive_long_form_matches_short() {
     let sb = Sandbox::new("interactive-long");
     let file = sb.file("a.txt", "x");
     let out = run(
-        &[
-            "--interactive=never",
-            file.to_string_lossy().as_ref(),
-        ],
+        &["--interactive=never", file.to_string_lossy().as_ref()],
         Some("n\n"),
     );
     assert_eq!(out.status, 0, "{}", out.stderr);

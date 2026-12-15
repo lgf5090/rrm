@@ -126,7 +126,11 @@ fn a_drive_root_is_still_handled_by_preserve_root() {
         "{}",
         out.stderr
     );
-    assert!(!out.stderr_has("refusing to remove '.' or '..'"), "{}", out.stderr);
+    assert!(
+        !out.stderr_has("refusing to remove '.' or '..'"),
+        "{}",
+        out.stderr
+    );
 }
 
 #[test]
@@ -153,7 +157,9 @@ fn preserve_root_refuses_a_globalroot_device_volume() {
     if len == 0 {
         return;
     }
-    let device = String::from_utf16_lossy(&buf[..len]).trim_end_matches('\0').to_owned();
+    let device = String::from_utf16_lossy(&buf[..len])
+        .trim_end_matches('\0')
+        .to_owned();
     let root = format!(r"\\?\GLOBALROOT{device}\");
     let out = run(&["-ri", "--preserve-root", root.as_str()], Some("n\n"));
     assert_eq!(out.status, 1, "{}", out.stderr);

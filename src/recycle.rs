@@ -55,7 +55,8 @@ pub struct Batch {
 }
 
 impl Batch {
-    pub fn new(verbose: bool) -> Self {        Self {
+    pub fn new(verbose: bool) -> Self {
+        Self {
             sid: win::user_sid(),
             policy: win::policy_allows(),
             verbose,
@@ -255,9 +256,7 @@ fn place(
             if verbose {
                 eprintln!("  {}：改名失败 {error}", shown.display());
             }
-            return Err(format!(
-                "改名到回收站失败（文件可能正被占用）: {error}"
-            ));
+            return Err(format!("改名到回收站失败（文件可能正被占用）: {error}"));
         }
         return Ok(item);
     }
@@ -273,7 +272,9 @@ fn extension(path: &Path) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    name.rfind('.').map(|at| name[at..].to_owned()).unwrap_or_default()
+    name.rfind('.')
+        .map(|at| name[at..].to_owned())
+        .unwrap_or_default()
 }
 
 /// 回收站里一个没用过的 `$I` / `$R` 名字对。
@@ -329,10 +330,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rrm-recycle-{}-{tag}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("rrm-recycle-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

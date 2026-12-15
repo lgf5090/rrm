@@ -14,8 +14,8 @@
 //! 不做“猜一个盘符”的危险推断。
 
 use std::ffi::{OsStr, OsString};
-use std::sync::OnceLock;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flavor {
@@ -206,10 +206,7 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
             );
         }
         for base in wsl_bases() {
-            let candidate = PathBuf::from(format!(
-                "{base}{}",
-                relative.replace('/', "\\")
-            ));
+            let candidate = PathBuf::from(format!("{base}{}", relative.replace('/', "\\")));
             if candidate.exists() {
                 return Ok(mapped_from(candidate, Flavor::WslDistro, original, text));
             }
@@ -218,7 +215,12 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
             "无法映射到 Windows 路径（Git Bash 请写成 /c/...，WSL 请写成 /mnt/c/... 或 \\\\wsl.localhost\\<发行版>\\...）",
         );
     }
-    Ok(mapped_from(PathBuf::from(text), Flavor::Windows, original, text))
+    Ok(mapped_from(
+        PathBuf::from(text),
+        Flavor::Windows,
+        original,
+        text,
+    ))
 }
 
 fn is_drive(text: &str) -> bool {
@@ -254,10 +256,7 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
 
 /// 发行版名只允许作为 UNC 的一段：非空、不是 `.`/`..`、不含 `\ / :`。
 fn valid_wsl_distro(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['\\', '/', ':'])
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':'])
 }
 
 /// 裸 POSIX 路径要不要去探测 WSL：Git Bash（MSYSTEM）下默认不探测，

@@ -299,34 +299,39 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
     let progress = Arc::new(Progress::default());
     // 监控线程用 Condvar 等待：收尾时立即唤醒，不会为了一下短删除白等 200 ms。
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
-    let monitor = (!plan.quiet && std::io::IsTerminal::is_terminal(&std::io::stderr())).then(|| {
-        let progress = Arc::clone(&progress);
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            use std::io::Write as _;
-            let (lock, cv) = &*stop;
-            let mut done = lock.lock().unwrap();
-            let mut last = 0u64;
-            loop {
-                let (guard, _) = cv.wait_timeout(done, Duration::from_millis(200)).unwrap();
-                done = guard;
-                if *done {
-                    break;
+    let monitor =
+        (!plan.quiet && std::io::IsTerminal::is_terminal(&std::io::stderr())).then(|| {
+            let progress = Arc::clone(&progress);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let (lock, cv) = &*stop;
+                let mut done = lock.lock().unwrap();
+                let mut last = 0u64;
+                loop {
+                    let (guard, _) = cv.wait_timeout(done, Duration::from_millis(200)).unwrap();
+                    done = guard;
+                    if *done {
+                        break;
+                    }
+                    let now = progress.removed.load(Ordering::Relaxed);
+                    let rate = now.saturating_sub(last) * 5;
+                    last = now;
+                    let _ = write!(std::io::stderr(), "\r删除中 {now} 项  {rate}/s      ");
+                    let _ = std::io::stderr().flush();
                 }
-                let now = progress.removed.load(Ordering::Relaxed);
-                let rate = now.saturating_sub(last) * 5;
-                last = now;
-                let _ = write!(std::io::stderr(), "\r删除中 {now} 项  {rate}/s      ");
-                let _ = std::io::stderr().flush();
-            }
-        })
-    });
+            })
+        });
 
     let pace = Pace::new();
     let across = nodes.first().is_some_and(|node| win::is_solid(&node.path));
     let root_volume = plan
         .one_file_system
-        .then(|| nodes.first().and_then(|node| win::volume_name_of_root(&node.path)))
+        .then(|| {
+            nodes
+                .first()
+                .and_then(|node| win::volume_name_of_root(&node.path))
+        })
         .flatten();
     let walk = Walk {
         queue: Mutex::new(Queue {
@@ -1014,7 +1019,11 @@ fn pace_of(
     let rate = f64::from(count.max(1)) / window.as_secs_f64().max(1e-9);
     let per_op_cpu = cpu_delta.as_secs_f64() / f64::from(count.max(1));
     if allowed <= 1 || timing.base_cpu.is_none() {
-        timing.base_cpu = Some(timing.base_cpu.map_or(per_op_cpu, |base| base.min(per_op_cpu)));
+        timing.base_cpu = Some(
+            timing
+                .base_cpu
+                .map_or(per_op_cpu, |base| base.min(per_op_cpu)),
+        );
     }
     // 首个窗口只建立基准（base_cpu / best_rate / best_allowed），不急着加减线程。
     if timing.best_rate.is_none() {

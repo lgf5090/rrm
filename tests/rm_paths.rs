@@ -83,17 +83,16 @@ fn long_paths_beyond_max_path_are_handled() {
 #[test]
 fn spaces_unicode_and_leading_dots_in_names() {
     let sb = Sandbox::new("names");
-    let names = [
-        "有 空格.txt",
-        "dot.hidden",
-        ".gitignore",
-        "-dash.txt",
-    ];
+    let names = ["有 空格.txt", "dot.hidden", ".gitignore", "-dash.txt"];
     for name in names {
         sb.file(name, "x");
     }
     let mut args: Vec<String> = vec!["-f".into(), "--".into()];
-    args.extend(names.iter().map(|n| sb.path(n).to_string_lossy().into_owned()));
+    args.extend(
+        names
+            .iter()
+            .map(|n| sb.path(n).to_string_lossy().into_owned()),
+    );
     let out = run(&args, None);
     assert_eq!(out.status, 0, "{}", out.stderr);
     for name in names {
@@ -112,6 +111,8 @@ fn names_windows_normally_mangles_are_removed() {
     // 上面故意把 -r 放在操作数之后：选项与操作数可以任意穿插。
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert!(!sb.exists("trailing."));
+    assert!(std::fs::symlink_metadata(format!(r"\\?\{}\trailing.", sb.root.display())).is_err());
+    assert!(std::fs::symlink_metadata(format!(r"\\?\{}\trailing ", sb.root.display())).is_err());
 }
 
 #[test]
@@ -132,11 +133,7 @@ fn device_names_inside_a_tree_are_removed() {
 fn an_unmappable_posix_path_is_refused_with_a_hint() {
     let out = run(&["/definitely/not/a/wsl/path"], None);
     assert_eq!(out.status, 1);
-    assert!(
-        out.stderr_has("无法映射到 Windows 路径"),
-        "{}",
-        out.stderr
-    );
+    assert!(out.stderr_has("无法映射到 Windows 路径"), "{}", out.stderr);
 }
 
 #[test]
@@ -155,11 +152,7 @@ fn verbose_separator_follows_the_operand_style() {
     sb.file("build/obj/x.o", "x");
     let out = run_in(Some(&sb.root), &["-rv", "build/"], None);
     assert_eq!(out.status, 0, "{}", out.stderr);
-    assert!(
-        out.stdout_has("removed 'build/obj/x.o'"),
-        "{}",
-        out.stdout
-    );
+    assert!(out.stdout_has("removed 'build/obj/x.o'"), "{}", out.stdout);
     assert!(
         out.stdout_has("removed directory 'build/obj'"),
         "{}",

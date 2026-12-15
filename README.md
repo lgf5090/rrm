@@ -215,7 +215,7 @@ rrm --recycle -v f.txt
 ## 测试
 
 ```bash
-cargo test                 # 单元测试 + 7 个集成测试套件
+cargo test                 # 单元测试 + 8 个集成测试套件
 cargo test --release       # 同上（release 下 panic=abort，失败用例会留下沙盒）
 cargo clippy --all-targets -- -D warnings
 ```

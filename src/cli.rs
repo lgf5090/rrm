@@ -344,7 +344,10 @@ mod tests {
 
     #[test]
     fn interactive_forms() {
-        assert_eq!(options(&["--interactive", "x"]).interactive, Interactive::Always);
+        assert_eq!(
+            options(&["--interactive", "x"]).interactive,
+            Interactive::Always
+        );
         assert_eq!(
             options(&["--interactive=never", "x"]).interactive,
             Interactive::Never
@@ -386,8 +389,14 @@ mod tests {
 
     #[test]
     fn help_and_version_win_over_the_rest() {
-        assert!(matches!(parse_args(&["-rf", "--help", "x"]).unwrap(), Parsed::Help));
-        assert!(matches!(parse_args(&["--version"]).unwrap(), Parsed::Version));
+        assert!(matches!(
+            parse_args(&["-rf", "--help", "x"]).unwrap(),
+            Parsed::Help
+        ));
+        assert!(matches!(
+            parse_args(&["--version"]).unwrap(),
+            Parsed::Version
+        ));
         assert!(matches!(parse_args(&["-h"]).unwrap(), Parsed::Help));
     }
 
@@ -437,10 +446,7 @@ mod tests {
             &["--help=x"],
         ] {
             let err = parse_args(args).err().expect("must reject value");
-            assert!(
-                err.contains("doesn't allow an argument"),
-                "{args:?}: {err}"
-            );
+            assert!(err.contains("doesn't allow an argument"), "{args:?}: {err}");
         }
     }
 

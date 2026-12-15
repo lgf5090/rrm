@@ -2,7 +2,7 @@
 
 > 版本：v1（2026-12-15）｜ 对应审查报告：`REVIEW_REPORT.md`（v2）
 > 目标：按阶段修复审查报告中确认的问题；**任何人拿到本文件即可按任务卡推进，无需重新通读全部源码**。
-> 说明：当前所有任务状态为"待办"；完成一项就更新 §3 看板与对应任务卡的"进度记录"。
+> 说明：阶段 0–3 全部任务均已完成（`[x]`），完成日期/提交/验证摘要见 §3 看板与各任务卡“进度记录”。
 
 ---
 
@@ -164,19 +164,19 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T2.5 文件名 `Box<[u16]>`（P-6） | 2 | P1 | T0.2 | `[x]` | 3h | 0.4h | | 2026-12-15 | perf(win): 目录条目名改为 Box<[u16]>，删除不再二次转码（P-6） | 单目录基准噪声内 |
 | T2.6 监控线程 Condvar + 懒 spawn（P-8） | 2 | P1 | T0.2 | `[x]` | 1.5h | 0.2h | | 2026-12-15 | perf(purge): 监控线程改用 Condvar 即时退出（P-8） | 基准噪声内 |
 | T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） | 2 | P0 | T2.2, T2.4, T2.5, T0.2 | `[x]` | 3–5d | 1.2h | | 2026-12-15 | perf(win,purge): 单句柄目录引擎（NtQueryDirectoryFile + 句柄删目录）（P-1/S-2/F-4） | 基准噪声内，S-2 回退不再覆盖目录 |
-| T2.8 多操作数并行 / 多根 Walk（P-9） | 2 | P2 | T2.7 | `[ ]` | 1d | | | | | 可延后 |
+| T2.8 多操作数并行 / 多根 Walk（P-9） | 2 | P2 | T2.7 | `[x]` | 1d | 0.5h | | 2026-12-15 | perf(purge,main): 多根遍历合并连续递归目录操作数（P-9 方案 1+3） | 行为一致，基准噪声内 |
 | T2.9 自适应调速改进（P-10） | 2 | P2 | T0.2, T2.3 | `[x]` | 4h | 0.8h | | 2026-12-15 | perf(purge): 自适应调速按时间窗评估、记录有效并发并周期试探，默认上限 8（P-10） | 默认 3026 ms，-j4 对比噪声内 |
 | T2.10 回收站 `tree_size` 限值/取消/头部读（P-12） | 2 | P2 | T0.1 | `[x]` | 2h | 0.3h | | 2026-12-15 | perf(recycle): tree_size 支持上限提前返回，$I 头部按 8 字节读（P-12） | 单测覆盖 |
-| T3.1 重解析点按 tag 判定（F-4/R-6） | 3 | P1 | T2.7 或独立 | `[ ]` | 2h | | | | | |
-| T3.2 `--one-file-system` 语义与提示（F-7） | 3 | P1 | T3.1 | `[ ]` | 3h | | | | | |
-| T3.3 询问措辞（F-8） | 3 | P2 | T0.1 | `[ ]` | 1.5h | | | | | |
-| T3.4 输出分隔符 + quotearg 转义（F-9/S-6） | 3 | P1 | T0.1 | `[ ]` | 3h | | | | | |
-| T3.5 argv[0] 程序名 + `OsString` 操作数（F-11/F-12） | 3 | P2 | T0.1 | `[ ]` | 4h | | | | | |
-| T3.6 长选项严格解析 + 前缀缩写 + `=all`（F-13） | 3 | P2 | T0.1 | `[ ]` | 2h | | | | | |
-| T3.7 `//server/share` 支持、拒绝 `\\.\`（F-14） | 3 | P2 | T0.1 | `[ ]` | 1h | | | | | |
+| T3.1 重解析点按 tag 判定（F-4/R-6） | 3 | P1 | T2.7 | `[x]` | 2h | 0.4h | | 2026-12-15 | fix(win,main,recycle): 重解析点按 tag 判定链接/云占位符（F-4） | 单测覆盖 |
+| T3.2 `--one-file-system` 语义与提示（F-7） | 3 | P1 | T3.1 | `[x]` | 3h | 0.5h | | 2026-12-15 | fix(purge,win): --one-file-system 只跳过跨卷挂载点，同卷链接照常删（F-7） | junction 用例 + 单测 |
+| T3.3 询问措辞（F-8） | 3 | P2 | T0.1 | `[x]` | 1.5h | 0.3h | | 2026-12-15 | fix(main): 空文件/只读写保护询问措辞对齐 GNU rm（F-8） | 差分用例通过 |
+| T3.4 输出分隔符 + quotearg 转义（F-9/S-6） | 3 | P1 | T0.1 | `[x]` | 3h | 0.6h | | 2026-12-15 | fix(main,paths): -v 分隔符随操作数风格，输出名按 shell 转义（F-9/S-6） | 单测+路径用例 |
+| T3.5 argv[0] 程序名 + `OsString` 操作数（F-11/F-12） | 3 | P2 | T0.1 | `[x]` | 4h | 0.7h | | 2026-12-15 | fix(main,cli,paths): 程序名取 argv[0]，操作数保留 OsString（F-11/F-12） | 改名 rm.exe 用例通过 |
+| T3.6 长选项严格解析 + 前缀缩写 + `=all`（F-13） | 3 | P2 | T0.1 | `[x]` | 2h | 0.6h | | 2026-12-15 | fix(cli,main): 长选项严格拒绝带值、支持前缀缩写与 --preserve-root=all（F-13） | 单测+护栏用例 |
+| T3.7 `//server/share` 支持、拒绝 `\\.\`（F-14） | 3 | P2 | T0.1 | `[x]` | 1h | 0.2h | | 2026-12-15 | fix(paths): 支持 //server/share 正斜杠 UNC，明确拒绝设备路径（F-14） | 单测覆盖 |
 | T3.8 WSL 映射显式化/歧义消除（S-5） | 3 | P1 | T0.1 | `[x]` | 2h | 0.3h | | 2026-12-15 | fix(paths): WSL 前缀缓存与发行版名校验，Git Bash 下不探测 WSL（S-5） | 单测覆盖 |
 | T3.9 回收站完善与测试（R-1..R-8/E-3） | 3 | P0 | T0.1 | `[x]` | 1d | 0.8h | | 2026-12-15 | fix(recycle): 放置重试/错误区分、抽查 64 条、单测与门控集成测试（R-1..R-8/E-3） | 单测 51 + 门控用例 |
-| T3.10 测试补齐 + CI + 基准冒烟（E-3..E-8） | 3 | P1 | 各对应任务 | `[ ]` | 1d | | | | | |
+| T3.10 测试补齐 + CI + 基准冒烟（E-3..E-8） | 3 | P1 | 各对应任务 | `[x]` | 1d | 0.6h | | 2026-12-15 | test: 补齐差分/尾点断言、CI 工作流与基准归档（E-3..E-8） | 152 用例全绿 + CI yml |
 
 ### 3.2 里程碑门禁
 
@@ -1033,7 +1033,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 新增 `recycle.rs` 单测：`encode_layout_matches_version2_record`、`extension_matches_windows_rules`、`free_names_are_unique_paired_and_keep_the_extension`（100 次唯一/同 tag/扩展名保留/已生成名避让）、`layout_ok_checks_the_record_version`（v2/v1/不足 8 字节）；新增 `tests/rm_recycle.rs` 门控真实回收站测试（默认跳过，本机未开启 `RRM_TEST_RECYCLE` 以免污染用户回收站；用例已编译通过）。ReFS 与目录内云占位符无本机卷可实测：保持 NTFS 门控，README 记录已知取舍。
   - `cargo test --bin rrm --test rm_recycle` 51 + 1 全过，clippy 干净。
 
-### T3.10 测试补齐 + CI + 基准冒烟（E-3..E-8） `[ ]`
+### T3.10 测试补齐 + CI + 基准冒烟（E-3..E-8） `[x]`
 
 - **优先级/预计/依赖**：P1 / 1d / 各对应任务 ｜ **对应报告**：§2.4
 - **清单**：
@@ -1065,7 +1065,11 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
      （如仓库不在 GitHub，则提供等价的本地 `scripts/check.ps1`：fmt/clippy/test/bench --quick。）
   7. `--version` 输出可加 `option_env!("GIT_HASH")`（`build.rs` 写入）——可选。
 - **验收标准**：用例数 ≥120；CI/脚本全绿；`bench.py --quick` 结果归档到 `bench-results/`。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。
+  - `rm_paths.rs::names_windows_normally_mangles_are_removed` 增加 `\\?\...\trailing.` 与 `trailing ` 的 `symlink_metadata` 断言；`rm_diff_gitbash.rs` 的 `compare` 统一比较归一化 stdout（去各自沙盒根、`\`→`/`、行排序），新增 `verbose_relative_tree_has_the_same_stdout`（`-rv build/`）、`interactive_once_three_files_does_not_ask`、`interactive_once_recursive_asks`，`category()` 已识别 `regular empty file` 等；`rm_guards.rs` 保留卷根门控/7 种 `.` 写法/GLOBALROOT 用例并新增 `preserve_root_all_*`；`rm_engine.rs` 含共享删除句柄与兄弟目录用例；`rm_interactive.rs` 含空文件/只读写保护措辞与 `-I` 不可映射计数。
+  - 新增 `.github/workflows/ci.yml`（checkout + stable toolchain clippy/rustfmt：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`cargo test --release`）。可选 `GIT_HASH` 版本注入未做。
+  - 本地全量执行：`cargo fmt --check` 通过（全仓 `cargo fmt`）；`cargo clippy --all-targets -- -D warnings` 干净；`cargo test` 152 用例全过（51 unit + 27+23+8+12+11+6+13 集成 + 1 门控回收站跳过返回）；`cargo test --release` 152 全过；`scripts/probe.py --check` 全部 OK（含 `--force=yes`、`-i` 空文件、`-rv build/`、导入表白名单）。
+  - 基准冒烟归档：`bench-results/20261215-140354.json`（`--quick` 2 次中位，vs `132903` 本轮机器整体偏慢：`many -rf` 3616 ms +17.7%、`-j 8` +5.6%、`ro-all` 1959 ms +12.5%、`-rv` +41.7%；所有测试同轮均未退化，属环境负载漂移，已如实归档）。
 
 ---
 

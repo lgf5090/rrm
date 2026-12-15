@@ -8,7 +8,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use common::{Sandbox, Output, junction, run, run_program};
+use common::{Output, Sandbox, junction, run, run_program};
 
 const GIT_RM: &str = r"C:\Program Files\Git\usr\bin\rm.exe";
 
@@ -78,6 +78,16 @@ fn category(output: &Output) -> String {
     found.join(",")
 }
 
+/// 归一化 stdout 再比较：去掉各自沙盒根前缀，分隔符统一成 `/`，行排序。
+fn normalized_stdout(text: &str, sandbox_root: &str) -> Vec<String> {
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|line| line.replace(sandbox_root, "<ROOT>").replace('\\', "/"))
+        .collect();
+    lines.sort();
+    lines
+}
+
 fn compare(scenario: &Scenario) {
     let Some(git) = git_rm() else {
         return;
@@ -118,6 +128,14 @@ fn compare(scenario: &Scenario) {
         scenario.name,
         mine.stderr,
         reference.stderr
+    );
+    assert_eq!(
+        normalized_stdout(&mine.stdout, &ours.msys(&ours.root)),
+        normalized_stdout(&reference.stdout, &theirs.msys(&theirs.root)),
+        "{}: stdout 不一致\nrrm: {:?}\nrm : {:?}",
+        scenario.name,
+        mine.stdout,
+        reference.stdout
     );
 }
 
@@ -169,6 +187,10 @@ fn read_only_dir(sb: &Sandbox) {
 fn read_only_empty_dir(sb: &Sandbox) {
     let dir = sb.dir("d");
     sb.read_only(&dir);
+}
+
+fn build_tree(sb: &Sandbox) {
+    sb.file("build/obj/x.o", "x");
 }
 
 fn link_tree(sb: &Sandbox) {
@@ -384,6 +406,39 @@ fn a_read_only_empty_directory_with_dir() {
         options: &["-d"],
         operands: &["d"],
         input: None,
+    });
+}
+
+#[test]
+fn verbose_relative_tree_has_the_same_stdout() {
+    compare(&Scenario {
+        name: "verbose-tree",
+        setup: build_tree,
+        options: &["-rv"],
+        operands: &["build/"],
+        input: None,
+    });
+}
+
+#[test]
+fn interactive_once_three_files_does_not_ask() {
+    compare(&Scenario {
+        name: "I-three",
+        setup: four_files,
+        options: &["-I"],
+        operands: &["f0.txt", "f1.txt", "f2.txt"],
+        input: Some("n\n"),
+    });
+}
+
+#[test]
+fn interactive_once_recursive_asks() {
+    compare(&Scenario {
+        name: "I-recursive",
+        setup: one_dir,
+        options: &["-I", "-r"],
+        operands: &["d"],
+        input: Some("n\n"),
     });
 }
 
