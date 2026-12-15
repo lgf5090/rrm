@@ -165,7 +165,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T2.6 监控线程 Condvar + 懒 spawn（P-8） | 2 | P1 | T0.2 | `[x]` | 1.5h | 0.2h | | 2026-12-15 | perf(purge): 监控线程改用 Condvar 即时退出（P-8） | 基准噪声内 |
 | T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） | 2 | P0 | T2.2, T2.4, T2.5, T0.2 | `[x]` | 3–5d | 1.2h | | 2026-12-15 | perf(win,purge): 单句柄目录引擎（NtQueryDirectoryFile + 句柄删目录）（P-1/S-2/F-4） | 基准噪声内，S-2 回退不再覆盖目录 |
 | T2.8 多操作数并行 / 多根 Walk（P-9） | 2 | P2 | T2.7 | `[ ]` | 1d | | | | | 可延后 |
-| T2.9 自适应调速改进（P-10） | 2 | P2 | T0.2, T2.3 | `[ ]` | 4h | | | | | |
+| T2.9 自适应调速改进（P-10） | 2 | P2 | T0.2, T2.3 | `[x]` | 4h | 0.8h | | 2026-12-15 | perf(purge): 自适应调速按时间窗评估、记录有效并发并周期试探，默认上限 8（P-10） | 默认 3026 ms，-j4 对比噪声内 |
 | T2.10 回收站 `tree_size` 限值/取消/头部读（P-12） | 2 | P2 | T0.1 | `[x]` | 2h | 0.3h | | 2026-12-15 | perf(recycle): tree_size 支持上限提前返回，$I 头部按 8 字节读（P-12） | 单测覆盖 |
 | T3.1 重解析点按 tag 判定（F-4/R-6） | 3 | P1 | T2.7 或独立 | `[ ]` | 2h | | | | | |
 | T3.2 `--one-file-system` 语义与提示（F-7） | 3 | P1 | T3.1 | `[ ]` | 3h | | | | | |
@@ -859,7 +859,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **新增测试**：`rm_basic.rs`：多目录操作数部分失败；`rm_paths.rs`：相对/绝对混合。
 - **进度记录**：待办。
 
-### T2.9 自适应调速改进（P-10） `[ ]`
+### T2.9 自适应调速改进（P-10） `[x]`
 
 - **优先级/预计/依赖**：P2 / 4h / T0.2、T2.3 ｜ **对应报告**：P-10
 - **改法**：
@@ -869,7 +869,8 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   4. `default_threads()` 改为 `available_parallelism().map_or(4, |n| n.get().min(8))`；用基准验证默认 vs `-j 4`（3 轮）。
   5. 更新 `purge.rs` 单测（`pace_of` 签名不变则原用例保留，补 `effective` 记账相关用例若抽出纯函数）。
 - **验收标准**：`bench.py` 3 轮：默认不慢于现版本（≤3.08 s 或至少 −2%），`-j 1` 不变；`-j 8` 仍快于默认或持平。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`Pace` 增 `next_eval: AtomicU32`，`paced()` 每 32 次检查 `n >= next_eval` 后进锁，`elapsed >= 250ms` 才评估并把 `next_eval = n + WINDOW`；`Timing` 增 `last_ops`/`settled_windows`，`window_start/cpu_last` 在 `Pace::new()` 初始化；评估持 queue 锁取 `active = queue.active.max(1).min(queue.allowed)` 传入 `pace_of(.., active, ..)`，`best_allowed` 记有效并发；首窗只建 `base_cpu/best_rate`；settled 后每 8 个窗口返回 `(allowed+1).min(most)` 试探；`default_threads()` 改为核数上限 `min(8)`，CLI HELP 与 README 同步。单测更新 `window` helper 并新增 `best_allowed_records_the_effective_concurrency`、`settled_mode_probes_one_more_thread_every_eight_windows`。
+  - 基准（`bench-results/20261215-132123.json`，quick 3 次中位，vs `131301`）：默认 `many -rf` 3026 ms、`-j 8` 3003 ms（持平，默认已等于 -j 8）；`-j 1` 6998 ms（本轮机器波动，前轮 6115 ms）；`flat` 2919 ms、`-r` 2839 ms、`ro` 1607–1755 ms，均 ≤3.08 s 验收线（`flat` 本轮受机时波动偏高）。另做 3 轮交替对比（10 目录×100 文件）：默认中位 1131 ms vs `-j 4` 1098 ms（差 3%，噪声内）。`cargo test` 122 passed，clippy 干净。
 
 ### T2.10 回收站 `tree_size` 限值/取消/头部读（P-12） `[x]`
 

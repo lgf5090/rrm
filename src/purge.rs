@@ -202,8 +202,10 @@ struct Queue {
 
 /// 一次操作里跨文件夹保留的并发结论。
 struct Pace {
-    /// 已完成的删除计数（原子，无锁快路径）；每满一个窗口才碰互斥量。
+    /// 已完成的删除计数（原子，无锁快路径）；每 32 次才检查一次时间。
     ops: AtomicU32,
+    /// 下一次允许评估的最小 ops 计数（评估后设为 n + WINDOW）。
+    next_eval: AtomicU32,
     timing: Mutex<Timing>,
 }
 
@@ -211,6 +213,7 @@ impl Pace {
     fn new() -> Self {
         Self {
             ops: AtomicU32::new(0),
+            next_eval: AtomicU32::new(0),
             timing: Mutex::new(Timing {
                 window_start: Some(Instant::now()),
                 cpu_last: win::process_cpu_time(),
@@ -229,6 +232,10 @@ struct Timing {
     best_allowed: usize,
     /// 连续没变快的窗口数。
     misses: u8,
+    /// 已经 settled 之后又过了多少个窗口（每 8 个允许 +1 试探一次）。
+    settled_windows: u8,
+    /// 上一次评估时的 ops 计数（算窗口内实际删了多少）。
+    last_ops: u32,
     window_start: Option<Instant>,
     cpu_last: Duration,
     /// 已经出现过“加了线程也没用”：之后只加减 1，不再翻倍。
@@ -731,28 +738,44 @@ impl Walk<'_> {
         }
     }
 
-    /// 一次删除成功之后：每满一个窗口才拿互斥量重新定并发数。
+    /// 一次删除成功之后：每 32 次才做一次时间检查，超过 250 ms 且到点才评估。
     fn paced(&self) {
         let n = self.pace.ops.fetch_add(1, Ordering::Relaxed) + 1;
-        if !n.is_multiple_of(WINDOW) {
+        if !n.is_multiple_of(32) {
             return;
         }
-        self.evaluate_window();
-    }
-
-    fn evaluate_window(&self) {
+        if n < self.pace.next_eval.load(Ordering::Relaxed) {
+            return;
+        }
         let mut timing = self.pace.timing.lock().unwrap();
         let now = Instant::now();
         let start = timing.window_start.unwrap_or(now);
+        let elapsed = now.saturating_duration_since(start);
+        // 窗口太短就攒到 250 ms 再看：刚启动/极快目录的窗口噪声大，动不动调线程反而抖。
+        if elapsed < Duration::from_millis(250) {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap();
         let cpu = win::process_cpu_time();
         let cpu_delta = cpu.saturating_sub(timing.cpu_last);
-        let window = now.saturating_duration_since(start);
+        let count = n.wrapping_sub(timing.last_ops).max(1);
+        let active = queue.active.max(1).min(queue.allowed);
+        timing.last_ops = n;
         timing.window_start = Some(now);
         timing.cpu_last = cpu;
-
-        let mut queue = self.queue.lock().unwrap();
-        let allowed = pace_of(&mut timing, queue.allowed, self.most, window, WINDOW, cpu_delta);
+        let allowed = pace_of(
+            &mut timing,
+            queue.allowed,
+            active,
+            self.most,
+            elapsed,
+            count,
+            cpu_delta,
+        );
         drop(timing);
+        self.pace
+            .next_eval
+            .store(n.saturating_add(WINDOW), Ordering::Relaxed);
         let more = allowed > queue.allowed;
         queue.allowed = allowed;
         drop(queue);
@@ -930,16 +953,26 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
 fn pace_of(
     timing: &mut Timing,
     allowed: usize,
+    active: usize,
     most: usize,
     window: Duration,
     count: u32,
     cpu_delta: Duration,
 ) -> usize {
     let allowed = allowed.max(1);
+    // 实际并发才是这个档位的真实成本：线程池上限是 8 不代表 8 个都在干。
+    let effective = active.max(1).min(allowed);
     let rate = f64::from(count.max(1)) / window.as_secs_f64().max(1e-9);
     let per_op_cpu = cpu_delta.as_secs_f64() / f64::from(count.max(1));
-    if allowed <= 1 {
+    if allowed <= 1 || timing.base_cpu.is_none() {
         timing.base_cpu = Some(timing.base_cpu.map_or(per_op_cpu, |base| base.min(per_op_cpu)));
+    }
+    // 首个窗口只建立基准（base_cpu / best_rate / best_allowed），不急着加减线程。
+    if timing.best_rate.is_none() {
+        timing.best_rate = Some(rate);
+        timing.best_allowed = effective;
+        timing.misses = 0;
+        return grow(allowed, most, timing.settled);
     }
     let cpu_ratio = match timing.base_cpu {
         Some(base) if base > 0.0 => per_op_cpu / base,
@@ -947,12 +980,12 @@ fn pace_of(
     };
     // 只要比“见过的最好吞吐”快一点，就认这个档位（2→4 往往只有几个百分点，
     // 用固定百分比当门槛会把真实提升当成噪声挡掉）。
-    let improved = timing.best_rate.is_none_or(|best| rate > best);
+    let improved = rate > timing.best_rate.unwrap_or(0.0);
     let cpu_ok = cpu_ratio <= MAX_CPU_GROWTH;
 
     if improved && cpu_ok {
         timing.best_rate = Some(rate);
-        timing.best_allowed = allowed;
+        timing.best_allowed = effective;
         timing.misses = 0;
         return grow(allowed, most, timing.settled);
     }
@@ -960,6 +993,11 @@ fn pace_of(
     timing.misses += 1;
     if timing.misses >= MISSES_BEFORE_SETTLE {
         timing.settled = true;
+        timing.settled_windows = timing.settled_windows.wrapping_add(1);
+        // 定住之后每 8 个窗口仍允许 +1 试探一次，避免一次偶发变慢永久锁死低并发。
+        if timing.settled_windows.is_multiple_of(8) {
+            return (allowed + 1).min(most);
+        }
         return timing.best_allowed.max(1);
     }
     // 还没到退回的时候：保持当前档位，再给一个窗口。
@@ -982,9 +1020,47 @@ mod tests {
 
     /// 以 `rate` 条/秒跑一个窗口（`count` 次删除共花 `cpu` 的 CPU）。
     fn window(timing: &mut Timing, allowed: usize, rate: f64, cpu: Duration) -> usize {
+        window_with_active(timing, allowed, allowed, rate, cpu)
+    }
+
+    fn window_with_active(
+        timing: &mut Timing,
+        allowed: usize,
+        active: usize,
+        rate: f64,
+        cpu: Duration,
+    ) -> usize {
         let count = WINDOW;
         let wall = Duration::from_secs_f64(f64::from(count) / rate);
-        pace_of(timing, allowed, 8, wall, count, cpu)
+        pace_of(timing, allowed, active, 8, wall, count, cpu)
+    }
+
+    #[test]
+    fn best_allowed_records_the_effective_concurrency() {
+        let mut timing = Timing::default();
+        // 上限 4 但实际只有 2 个线程在干：记有效并发 2，但增长仍从上限 4 起算。
+        assert_eq!(
+            window_with_active(&mut timing, 4, 2, 1000.0, Duration::from_millis(10)),
+            8
+        );
+        assert_eq!(timing.best_allowed, 2);
+    }
+
+    #[test]
+    fn settled_mode_probes_one_more_thread_every_eight_windows() {
+        let mut timing = Timing::default();
+        // 1 → 2，然后 2 一直不提速：settle 回 1（best_allowed=1）
+        assert_eq!(window(&mut timing, 1, 1000.0, Duration::from_millis(10)), 2);
+        assert_eq!(window(&mut timing, 2, 900.0, Duration::from_millis(11)), 2);
+        assert_eq!(window(&mut timing, 2, 900.0, Duration::from_millis(11)), 1);
+        assert!(timing.settled);
+        let mut last = 1;
+        for _ in 2..=8 {
+            last = window(&mut timing, last, 900.0, Duration::from_millis(11));
+        }
+        // 第 8 个 settled 窗口（上面循环结束处）返回 2 做试探
+        assert_eq!(last, 2);
+        assert_eq!(window(&mut timing, 2, 900.0, Duration::from_millis(11)), 1);
     }
 
     #[test]

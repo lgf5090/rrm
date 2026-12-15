@@ -27,7 +27,7 @@ pub const HELP: &str = "\
 rrm 扩展:
       --recycle         不永久删除，改为移入回收站（目录需配合 -r）
                         （一次改名 + 一条 $I 记录，不逐个打开文件）
-  -j, --threads=N       递归删除的线程上限（1–32，默认 4，自适应会在此基础上降低）
+  -j, --threads=N       递归删除的线程上限（1–32，默认 8，自适应会在此基础上降低）
   -q, --quiet           不显示进度行（默认只在终端显示）
       --nice            让出 CPU/IO 优先级（后台模式）；默认不启用
 
@@ -84,10 +84,10 @@ impl Default for Options {
     }
 }
 
-/// 默认并发上限：4（或更少的核）。删除的代价大半在文件系统与实时杀软里，
-/// 线程再多只是排队，自适应还会继续往下收。
+/// 默认并发上限：8（或更少的核）。删除的代价大半在文件系统与实时杀软里，
+/// 线程再多只是排队；自适应会按吞吐与 CPU 成本继续往下收。
 fn default_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get().min(4))
+    std::thread::available_parallelism().map_or(4, |n| n.get().min(8))
 }
 
 pub enum Parsed {
