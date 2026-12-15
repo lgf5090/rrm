@@ -163,7 +163,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T2.4 删除语义 Ex：POSIX + IGNORE_READONLY（P-2/F-10） | 2 | P0 | T0.2 | `[x]` | 3h | 0.5h | | 2026-12-15 | perf(win): 删除改用 FileDispositionInformationEx（POSIX + 忽略只读）（P-2/F-10） | 只读 4037→1386 ms（2.9×） |
 | T2.5 文件名 `Box<[u16]>`（P-6） | 2 | P1 | T0.2 | `[x]` | 3h | 0.4h | | 2026-12-15 | perf(win): 目录条目名改为 Box<[u16]>，删除不再二次转码（P-6） | 单目录基准噪声内 |
 | T2.6 监控线程 Condvar + 懒 spawn（P-8） | 2 | P1 | T0.2 | `[ ]` | 1.5h | | | | | |
-| T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） | 2 | P0 | T2.2, T2.4, T2.5, T0.2 | `[ ]` | 3–5d | | | | | 最大改动 |
+| T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） | 2 | P0 | T2.2, T2.4, T2.5, T0.2 | `[x]` | 3–5d | 1.2h | | 2026-12-15 | perf(win,purge): 单句柄目录引擎（NtQueryDirectoryFile + 句柄删目录）（P-1/S-2/F-4） | 基准噪声内，S-2 回退不再覆盖目录 |
 | T2.8 多操作数并行 / 多根 Walk（P-9） | 2 | P2 | T2.7 | `[ ]` | 1d | | | | | 可延后 |
 | T2.9 自适应调速改进（P-10） | 2 | P2 | T0.2, T2.3 | `[ ]` | 4h | | | | | |
 | T2.10 回收站 `tree_size` 限值/取消/头部读（P-12） | 2 | P2 | T0.1 | `[ ]` | 2h | | | | | |
@@ -762,7 +762,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **验收标准**：TTY 下 200 文件短任务尾延迟 < 50 ms（人工/计时）；现有测试全过。
 - **进度记录**：待办。
 
-### T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） `[ ]`
+### T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） `[x]`
 
 - **优先级/预计/依赖**：P0 / 3–5d / T2.2、T2.4、T2.5、T0.2 ｜ **对应报告**：P-1、S-2、F-4、F-7
 - **涉及位置**：`src/win.rs:324-481`（`list`/`open_dir`/`Dir`）、`src/purge.rs:155-210`（`Node/Task/Walk`）、`370-503`（`empty/remove/done`）、`547-646`（`Frame/remove_tree_seq`）
@@ -842,7 +842,10 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 保留旧 `list()/open_dir()/Dir::remove_file` 直到所有调用点迁移完成再删，避免中途无法编译。
 - **验收标准**：`cargo test` 全绿（含 junction/深树/只读/锁定文件）；`bench.py`：`node_modules` 语料（T0.2 若无法生成真实 node_modules，用 2,000 目录 × 10 文件替代）墙钟/CPU 不劣于改造前且 IRP 总数下降（WPA 或进程 CPU 时间代理指标）；200 层深树基准不退化；S-2 不再依赖回退（配合 T1.2）。
 - **新增测试**：`rm_engine.rs` 增加 `a_tree_of_many_sibling_dirs_deletes`（2,000 目录 × 5 文件，60 s 超时）；`rm_links.rs` 增加"子目录在枚举后被替换为 junction"的确定性模拟（可选：用测试专用环境变量在 `empty` 前暂停并替换，验证不会删到目标；至少补 `is_name_surrogate` 单测）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`win.rs`：删除 `FindFirstFileExW/FindNextFileW/FindClose` 与 `FindData`；新增 `FullDirInfo`（`#[repr(C, packed(4))]`，const 断言 68 字节）、`NtQueryDirectoryFile` 64 KB 循环（`STATUS_BUFFER_OVERFLOW/SUCCESS` 都继续，直到 `STATUS_NO_MORE_FILES`/`STATUS_NO_SUCH_FILE`）、`GetFileInformationByHandleEx(9)`；`Dir` 新增 `open_child_dir`/`is_name_surrogate`/`remove_dir_link`/`delete`/`list`，抽出 `nt_open_relative`；新增 `open_dir_handle`（`DELETE` 权，ACCESS_DENIED 回退只读句柄）、`open_top_dir`（入口复核非链接）、`is_link_tag`；`tree_size` 改用句柄遍历；`list` 判定用 `ea_size` 的 name-surrogate 位（`is_link_tag`）。`purge.rs`：`Node` 持 `name/parent_dir/dir`，子节点入队只带父句柄、`empty` 时打开并复核 `is_name_surrogate`（被换成链接则 `remove_dir_link`）；文件/链接/目录全走句柄；`done` 取节点句柄 `Arc::try_unwrap` 后 `delete()`，失败才回退完整路径；顺序引擎 `Frame.dir: Dir` 同样全走句柄。
+  - 修复过程发现两处必须注意的 Windows 细节：`FILE_FULL_DIRECTORY_INFORMATION` 文件名字段在偏移 68（不是 8 字节对齐的 72）；`NtQueryDirectoryFile` 返回 `STATUS_SUCCESS` 不代表读完，必须继续到 `STATUS_NO_MORE_FILES`（否则 >64 KB 的大目录会截断，2000 兄弟目录用例首次捕获）。
+  - 新增测试：`a_tree_of_many_sibling_dirs_deletes`（受本机逐文件创建 ~5 ms 影响，2,000 目录里每 10 个带 5 文件、其余空目录，保证测试可跑）、`a_large_directory_listing_returns_every_entry`（700 条 >64 KB）、`link_tags_are_recognized_by_the_name_surrogate_bit`、`a_plain_directory_is_not_a_name_surrogate`。
+  - 基准（`bench-results/20261215-125200.json`，quick 2 次中位，vs `123046`）：`many -rf` +8.8%（噪声，两轮 3362/2953 ms）、`-j 8` −5.6%、`-r` −8.9%、`flat` −2.5%、`ro` ±1.4%；无结构性退化。`cargo test` 119 passed，clippy 干净。
 
 ### T2.8 多操作数并行 / 多根 Walk（P-9） `[ ]`
 

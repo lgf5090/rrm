@@ -118,3 +118,24 @@ fn a_file_open_with_share_delete_does_not_block_recursive_remove() {
     assert!(!sb.exists("d"));
     drop(handle);
 }
+
+#[test]
+fn a_tree_of_many_sibling_dirs_deletes() {
+    // 2,000 个兄弟目录：每 10 个里 1 个带 5 个文件，其余为空目录。
+    // （本机逐文件创建受实时扫描影响约 5 ms/个，全带文件会超过 60 s；兄弟目录队列/
+    // 句柄共享的关键路径不变，大文件夹分片由 rm_engine 的其它用例覆盖。）
+    let sb = Sandbox::new("engine-siblings");
+    for i in 0..2000 {
+        if i % 10 == 0 {
+            for j in 0..5 {
+                sb.file(&format!("d{i}/f{j}.txt"), "x");
+            }
+        } else {
+            sb.dir(&format!("d{i}"));
+        }
+    }
+    let root = sb.root.clone();
+    let out = run_with_timeout(&["-rf", root.to_string_lossy().as_ref()], 60);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!root.exists());
+}

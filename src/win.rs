@@ -1,8 +1,8 @@
 //! Windows 层：本工具用到的 Win32 调用与最小封装。
 //!
 //! 没有任何第三方依赖：只声明需要的函数，静态链接 kernel32 / ntdll，advapi32 / shell32 按需加载。
-//! 目录枚举用 `FindFirstFileExW`（basic info + large fetch），一次拿到名字、属性和大小，
-//! 与 Arke 的 `RealFs::read_dir` 是同一个思路：删除时不需要再对每个条目 stat。
+//! 目录枚举用 `NtQueryDirectoryFile(FileFullDirectoryInformation)`，一次拿到名字、属性、
+//! 大小与重解析 tag：删除时不需要再对每个条目 stat，也没有 `FindFirstFileExW` 的包装开销。
 
 use std::ffi::OsString;
 use std::fs;
@@ -20,7 +20,6 @@ pub const ATTR_DIRECTORY: u32 = 0x10;
 pub const ATTR_REPARSE: u32 = 0x400;
 
 const INVALID: isize = -1;
-const ERROR_FILE_NOT_FOUND: i32 = 2;
 const DRIVE_FIXED: u32 = 3;
 const TOKEN_QUERY: u32 = 0x8;
 const TOKEN_USER: u32 = 1;
@@ -32,7 +31,6 @@ const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-const FILE_TRAVERSE: u32 = 0x0000_0020;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const DELETE: u32 = 0x0001_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -61,9 +59,16 @@ const SHCNE_UPDATEDIR: i32 = 0x1000;
 const SHCNF_PATHW: u32 = 0x0005;
 const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
-const FIND_EX_INFO_BASIC: u32 = 0;
-const FIND_EX_SEARCH_NAME_MATCH: u32 = 0;
-const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const FILE_ATTRIBUTE_TAG_INFO_CLASS: u32 = 9;
+const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
+const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+const STATUS_NO_SUCH_FILE: i32 = 0xC000_000F_u32 as i32;
+/// name-surrogate（symlink / junction / mount point）重解析 tag 都带这一位。
+const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 const NOT_FOUND_ATTRIBUTES: u32 = u32::MAX;
 
 #[repr(C)]
@@ -71,29 +76,6 @@ const NOT_FOUND_ATTRIBUTES: u32 = u32::MAX;
 pub struct FileTime {
     pub low: u32,
     pub high: u32,
-}
-
-/// `WIN32_FIND_DATAW`；`FindExInfoBasic` 下不含 8.3 短名，布局与系统结构一致。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FindData {
-    attributes: u32,
-    creation: FileTime,
-    accessed: FileTime,
-    written: FileTime,
-    size_high: u32,
-    size_low: u32,
-    reserved0: u32,
-    reserved1: u32,
-    name: [u16; 260],
-    short_name: [u16; 14],
-}
-
-impl Default for FindData {
-    fn default() -> Self {
-        // SAFETY: 全零是 WIN32_FIND_DATAW 的合法初值（所有字段都是 POD）。
-        unsafe { std::mem::zeroed() }
-    }
 }
 
 /// `UNICODE_STRING`：长度字段是**字节数**（不含结尾 0），不是字符数。
@@ -125,16 +107,6 @@ struct IoStatusBlock {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn FindFirstFileExW(
-        name: *const u16,
-        level: u32,
-        data: *mut FindData,
-        search: u32,
-        filter: *const core::ffi::c_void,
-        flags: u32,
-    ) -> isize;
-    fn FindNextFileW(handle: isize, data: *mut FindData) -> i32;
-    fn FindClose(handle: isize) -> i32;
     fn GetFileAttributesW(name: *const u16) -> u32;
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
@@ -188,6 +160,12 @@ unsafe extern "system" {
         kernel: *mut FileTime,
         user: *mut FileTime,
     ) -> i32;
+    fn GetFileInformationByHandleEx(
+        handle: isize,
+        class: u32,
+        buf: *mut core::ffi::c_void,
+        len: u32,
+    ) -> i32;
     #[cfg(test)]
     fn QueryDosDeviceW(device: *const u16, target: *mut u16, max: u32) -> u32;
 }
@@ -210,6 +188,19 @@ unsafe extern "system" {
         class: u32,
     ) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
+    fn NtQueryDirectoryFile(
+        handle: isize,
+        event: isize,
+        apc: *const core::ffi::c_void,
+        ctx: *const core::ffi::c_void,
+        iosb: *mut IoStatusBlock,
+        info: *mut core::ffi::c_void,
+        len: u32,
+        class: u32,
+        single: u8,
+        name: *mut UnicodeString,
+        restart: u8,
+    ) -> i32;
 }
 
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
@@ -444,60 +435,6 @@ pub fn volume_device_path(root: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// 列出 `dir`（应是 verbatim 路径）。空文件夹返回空列表。
-pub fn list(dir: &Path) -> io::Result<Vec<Child>> {
-    let pattern = dir.join("*");
-    let name = wide(&pattern);
-    let mut data = FindData::default();
-    // SAFETY: name 以 0 结尾；data 是合法的出参。
-    let handle = unsafe {
-        FindFirstFileExW(
-            name.as_ptr(),
-            FIND_EX_INFO_BASIC,
-            &mut data,
-            FIND_EX_SEARCH_NAME_MATCH,
-            ptr::null(),
-            FIND_FIRST_EX_LARGE_FETCH,
-        )
-    };
-    if handle == INVALID {
-        let error = io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(ERROR_FILE_NOT_FOUND) => Ok(Vec::new()),
-            _ => Err(error),
-        };
-    }
-    let mut out = Vec::new();
-    loop {
-        let end = data.name.iter().position(|&c| c == 0).unwrap_or(data.name.len());
-        let units = &data.name[..end];
-        // `.` 与 `..` 不是条目。
-        if !units.is_empty() && !is_dot(units) {
-            let attrs = data.attributes;
-            let is_dir = attrs & ATTR_DIRECTORY != 0;
-            let link = attrs & ATTR_REPARSE != 0;
-            let kind = match (link, is_dir) {
-                (true, true) => Kind::DirLink,
-                (_, true) => Kind::Dir,
-                _ => Kind::File,
-            };
-            out.push(Child {
-                name: units.to_vec().into_boxed_slice(),
-                attrs,
-                size: (u64::from(data.size_high) << 32) | u64::from(data.size_low),
-                kind,
-            });
-        }
-        // SAFETY: handle 有效；data 是可写结构。
-        if unsafe { FindNextFileW(handle, &mut data) } == 0 {
-            break;
-        }
-    }
-    // SAFETY: handle 由 FindFirstFileExW 打开，只关闭一次。
-    unsafe { FindClose(handle) };
-    Ok(out)
-}
-
 /// 名字是不是 `.` 或 `..`。
 fn is_dot(units: &[u16]) -> bool {
     let dot = b'.' as u16;
@@ -508,43 +445,54 @@ fn is_dot(units: &[u16]) -> bool {
     }
 }
 
-/// 打开一个目录，让 [`Dir::remove_file`] 能按“父句柄 + 名字”删里面的条目。
-///
-/// `DeleteFileW` 每次都要把完整路径从盘符开始重新解析：逐段查目录、查重解析点、
-/// 做访问检查。同一个文件夹里的几万个文件共用同一个父目录，这段工作被重复了几万遍
-/// ——实测单目录删除里约占一成时间。先打开一次父目录，后面每个条目只给最后一段名字，
-/// 路径解析就只剩一段。多线程下不能改用切换工作目录的办法（那是进程级的），句柄可以。
-///
-/// 打不开（权限不足、共享冲突）时返回 None，调用方退回完整路径删除。
-pub fn open_dir(dir: &Path) -> Option<Dir> {
-    let name = wide(dir);
-    // SAFETY: name 以 0 结尾。只请求“列目录 + 穿透”，不请求删除权：
-    // 目录本身最后仍由 RemoveDirectoryW 按完整路径删。
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            FILE_LIST_DIRECTORY | FILE_TRAVERSE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            0,
-        )
-    };
-    (handle != INVALID).then_some(Dir(handle))
+/// `FILE_FULL_DIRECTORY_INFORMATION`（class 2）：名字紧跟结构之后（偏移 68）。
+/// Windows 的定义按 4 字节对齐打包（文件名字段就在 68，而不是 8 字节对齐后的 72）。
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct FullDirInfo {
+    next_entry_offset: u32,
+    file_index: u32,
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    end_of_file: i64,
+    allocation_size: i64,
+    file_attributes: u32,
+    file_name_length: u32,
+    ea_size: u32,
 }
 
-/// 一个打开的目录句柄，用来按名字删它里面的条目。关闭时自动 `CloseHandle`。
+const _: () = assert!(std::mem::size_of::<FullDirInfo>() == 68);
+
+/// 重解析点是不是“名字代理”（symlink / junction / mount point）：只有这种才按链接处理。
+/// OneDrive、WOF、ProjFS 等数据/占位重解析点照常当文件或目录。
+pub fn is_link_tag(attrs: u32, tag: u32) -> bool {
+    attrs & ATTR_REPARSE != 0 && tag & IO_REPARSE_TAG_NAME_SURROGATE != 0
+}
+
+/// 一个打开的目录句柄，用来按名字删它里面的条目、列它、打开子目录。关闭时自动 `CloseHandle`。
 pub struct Dir(isize);
 
 impl Dir {
-    /// 删掉这个目录里的一个普通文件或文件链接。
-    ///
-    /// `name` 只能是最后一段（不含 `\`）。删除在**最后一个**指向它的句柄关闭时生效，
-    /// 所以这里打开、标记、立刻关闭：语义与 `DeleteFileW` 一致。
-    /// 只读文件会得到 `PermissionDenied`（NT 的 `STATUS_CANNOT_DELETE`），
-    /// 与 `DeleteFile` 一样，需要调用方先清掉只读属性。
+    /// 删掉这个目录里的一个普通文件或文件链接。只删链接本身，不碰它指向的东西。
     pub fn remove_file(&self, name: &[u16]) -> io::Result<()> {
+        // FILE_OPEN_REPARSE_POINT：链接只删链接本身，不碰它指向的东西。
+        let handle = Self::nt_open_relative(
+            self.0,
+            name,
+            DELETE,
+            FILE_NON_DIRECTORY_FILE | FILE_FLAG_OPEN_REPARSE_POINT,
+        )?;
+        let mut status = IoStatusBlock::default();
+        let marked = mark_delete(handle, &mut status);
+        // SAFETY: handle 由本函数打开，只关闭一次。
+        unsafe { CloseHandle(handle) };
+        marked
+    }
+
+    /// 从 `root` 目录句柄下按“最后一段名字”开一个对象。
+    fn nt_open_relative(root: isize, name: &[u16], access: u32, options: u32) -> io::Result<isize> {
         debug_assert!(name.len() * 2 <= u16::MAX as usize);
         let bytes = (name.len() * 2) as u16;
         let mut text = UnicodeString {
@@ -555,7 +503,7 @@ impl Dir {
         };
         let mut attributes = ObjectAttributes {
             length: std::mem::size_of::<ObjectAttributes>() as u32,
-            root_directory: self.0,
+            root_directory: root,
             object_name: &mut text,
             attributes: OBJ_CASE_INSENSITIVE,
             security_descriptor: ptr::null(),
@@ -564,24 +512,155 @@ impl Dir {
         let mut status = IoStatusBlock::default();
         let mut handle: isize = 0;
         // SAFETY: 名字缓冲与两个结构在调用期间存活；handle 是合法出参。
-        // FILE_OPEN_REPARSE_POINT：链接只删链接本身，不碰它指向的东西。
         let opened = unsafe {
             NtOpenFile(
                 &mut handle,
-                DELETE,
+                access,
                 &mut attributes,
                 &mut status,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                FILE_NON_DIRECTORY_FILE | FILE_FLAG_OPEN_REPARSE_POINT,
+                options,
             )
         };
         if opened < 0 {
-            return Err(nt_error(opened));
+            Err(nt_error(opened))
+        } else {
+            Ok(handle)
         }
+    }
+
+    /// 打开子目录（`FILE_OPEN_REPARSE_POINT`：若已被换成链接，打开的是链接本身，
+    /// 调用方用 [`Dir::is_name_surrogate`] 复核后按链接处理）。
+    pub fn open_child_dir(&self, name: &[u16]) -> io::Result<Dir> {
+        let handle = Self::nt_open_relative(
+            self.0,
+            name,
+            DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE
+                | FILE_SYNCHRONOUS_IO_NONALERT
+                | FILE_FLAG_OPEN_REPARSE_POINT
+                | FILE_OPEN_FOR_BACKUP_INTENT,
+        )?;
+        Ok(Dir(handle))
+    }
+
+    /// 这个句柄指向的是不是 name-surrogate 链接（junction / 目录 symlink）。
+    pub fn is_name_surrogate(&self) -> io::Result<bool> {
+        let mut info = [0u32; 2];
+        // SAFETY: self.0 是有效目录句柄；info 可写，长度 8 == FILE_ATTRIBUTE_TAG_INFO。
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                self.0,
+                FILE_ATTRIBUTE_TAG_INFO_CLASS,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of::<[u32; 2]>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(is_link_tag(info[0], info[1]))
+    }
+
+    /// 删掉这个目录里的一个目录链接（junction / symlink）：只删链接本身。
+    pub fn remove_dir_link(&self, name: &[u16]) -> io::Result<()> {
+        let handle = Self::nt_open_relative(
+            self.0,
+            name,
+            DELETE | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE
+                | FILE_SYNCHRONOUS_IO_NONALERT
+                | FILE_FLAG_OPEN_REPARSE_POINT
+                | FILE_OPEN_FOR_BACKUP_INTENT,
+        )?;
+        let mut status = IoStatusBlock::default();
         let marked = mark_delete(handle, &mut status);
         // SAFETY: handle 由本函数打开，只关闭一次。
         unsafe { CloseHandle(handle) };
         marked
+    }
+
+    /// 删掉这个目录本身（调用方必须确保这是最后一个句柄）。
+    pub fn delete(self) -> io::Result<()> {
+        let mut status = IoStatusBlock::default();
+        mark_delete(self.0, &mut status)
+        // self 在此之后 Drop，关闭最后一个句柄，POSIX 语义下目录随即消失。
+    }
+
+    /// 列出这个目录里的条目（不跟随链接）。空目录返回空列表。
+    pub fn list(&self) -> io::Result<Vec<Child>> {
+        // 8 字节对齐的 64 KB 缓冲，足够放下绝大多数目录（单条最多 ~1 KB）。
+        let mut buffer = vec![0u64; 8192];
+        let buffer_bytes = (buffer.len() * 8) as u32;
+        let mut out = Vec::new();
+        let mut restart = 1u8;
+        loop {
+            let mut status = IoStatusBlock::default();
+            // SAFETY: self.0 有效；buffer 可写且长度正确；restart 首轮 1，之后 0。
+            let result = unsafe {
+                NtQueryDirectoryFile(
+                    self.0,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut status,
+                    buffer.as_mut_ptr().cast(),
+                    buffer_bytes,
+                    2,
+                    0,
+                    ptr::null_mut(),
+                    restart,
+                )
+            };
+            restart = 0;
+            if result == STATUS_NO_MORE_FILES || result == STATUS_NO_SUCH_FILE {
+                break;
+            }
+            if result < 0 && result != STATUS_BUFFER_OVERFLOW {
+                return Err(nt_error(result));
+            }
+            let used = status.information;
+            if used == 0 {
+                break;
+            }
+            let base = buffer.as_ptr().cast::<u8>();
+            let mut offset = 0usize;
+            while offset + std::mem::size_of::<FullDirInfo>() <= used {
+                // SAFETY: offset + 结构大小 <= used <= 缓冲区大小；read_unaligned 不要求对齐。
+                let info = unsafe { ptr::read_unaligned(base.add(offset).cast::<FullDirInfo>()) };
+                let name_len = (info.file_name_length / 2) as usize;
+                let name_start = offset + std::mem::size_of::<FullDirInfo>();
+                if name_start + name_len * 2 > used {
+                    break;
+                }
+                // SAFETY: 名字在已写入的缓冲区内，按 u16 对齐（68 是 2 的倍数）。
+                let units =
+                    unsafe { std::slice::from_raw_parts(base.add(name_start).cast::<u16>(), name_len) };
+                if !units.is_empty() && !is_dot(units) {
+                    let attrs = info.file_attributes;
+                    let is_dir = attrs & ATTR_DIRECTORY != 0;
+                    let kind = match (is_link_tag(attrs, info.ea_size), is_dir) {
+                        (true, true) => Kind::DirLink,
+                        (_, true) => Kind::Dir,
+                        _ => Kind::File,
+                    };
+                    out.push(Child {
+                        name: units.to_vec().into_boxed_slice(),
+                        attrs,
+                        size: info.end_of_file as u64,
+                        kind,
+                    });
+                }
+                let step = info.next_entry_offset as usize;
+                if step == 0 {
+                    break;
+                }
+                offset += step;
+            }
+            // NtQueryDirectoryFile 返回 STATUS_SUCCESS 只表示这一批取到了条目，
+            // 目录没读完时要继续调用，直到 STATUS_NO_MORE_FILES。
+        }
+        Ok(out)
     }
 }
 
@@ -637,9 +716,60 @@ fn mark_delete(handle: isize, status: &mut IoStatusBlock) -> io::Result<()> {
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        // SAFETY: 句柄由 open_dir 打开，只关闭一次。
+        // SAFETY: 句柄由本类型持有，只关闭一次。
         unsafe { CloseHandle(self.0) };
     }
+}
+
+/// 按完整路径打开目录（顶层 / 顺序引擎用）。优先要 `DELETE` 权，好让最后能直接 `delete()`；
+/// 权限不足（ACCESS_DENIED）时退回只读遍历的句柄，删除目录时会以 Permission denied 上报。
+pub fn open_dir_handle(path: &Path) -> io::Result<Dir> {
+    let name = wide(path);
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    // SAFETY: name 以 0 结尾。
+    let mut handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            share,
+            ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            0,
+        )
+    };
+    if handle == INVALID {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(5) {
+            return Err(error);
+        }
+        // SAFETY: 同上，只是少了 DELETE 权；只读遍历仍可用，删目录会失败并上报。
+        handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                share,
+                ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                0,
+            )
+        };
+        if handle == INVALID {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(Dir(handle))
+}
+
+/// 打开递归起点目录，并确认它不是竞态替换出来的链接（不跟随、不递归进去）。
+pub fn open_top_dir(path: &Path) -> io::Result<Dir> {
+    let dir = open_dir_handle(path)?;
+    if dir.is_name_surrogate()? {
+        return Err(io::Error::other("path is a link, refusing to descend"));
+    }
+    Ok(dir)
 }
 
 /// NTSTATUS → `io::Error`：换算成 Win32 错误码，和 `DeleteFileW` 报的是同一套。
@@ -663,16 +793,20 @@ pub fn attributes(path: &Path) -> io::Result<u32> {
 
 /// 子树里文件的总字节数与个数（只看目录列表，不打开文件；不跟随链接）。
 pub fn tree_size(dir: &Path) -> Option<(u64, u64)> {
+    let root = open_dir_handle(dir).ok()?;
     let mut bytes = 0u64;
     let mut files = 0u64;
-    let mut pending = vec![dir.to_path_buf()];
+    let mut pending = vec![root];
     while let Some(current) = pending.pop() {
         if cancel_flag().load(Ordering::Relaxed) {
             return None;
         }
-        for child in list(&current).ok()? {
+        for child in current.list().ok()? {
             match child.kind {
-                Kind::Dir => pending.push(current.join(child.os_name())),
+                Kind::Dir => {
+                    let sub = current.open_child_dir(&child.name).ok()?;
+                    pending.push(sub);
+                }
                 Kind::DirLink => {}
                 Kind::File => {
                     if child.attrs & ATTR_REPARSE == 0 {
@@ -1142,4 +1276,45 @@ pub fn install_cancel_handler() {
     }
     // SAFETY: handler 是符合签名的函数指针，并注册为本进程的控制台处理函数。
     unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_tags_are_recognized_by_the_name_surrogate_bit() {
+        // junction / 目录 symlink 是名字代理；OneDrive 云占位符与 WOF 不是。
+        assert!(is_link_tag(ATTR_REPARSE, 0xA000_0003)); // MOUNT_POINT
+        assert!(is_link_tag(ATTR_REPARSE, 0xA000_000C)); // SYMLINK
+        assert!(!is_link_tag(ATTR_REPARSE, 0x9000_001A)); // CLOUD
+        assert!(!is_link_tag(ATTR_REPARSE, 0x9000_001C)); // CLOUD*
+        assert!(!is_link_tag(ATTR_REPARSE, 0x8000_0017)); // WOF
+        assert!(!is_link_tag(0, 0xA000_0003));
+    }
+
+    #[test]
+    fn a_large_directory_listing_returns_every_entry() {
+        let dir = std::env::temp_dir().join(format!("rrm-win-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let n = 700;
+        for i in 0..n {
+            fs::create_dir(dir.join(format!("entry_{i:05}_long_name"))).unwrap();
+        }
+        let handle = open_dir_handle(&dir).unwrap();
+        let entries = handle.list().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), n, "large dir listing truncated");
+    }
+
+    #[test]
+    fn a_plain_directory_is_not_a_name_surrogate() {
+        let dir = std::env::temp_dir().join(format!("rrm-win-dir-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let handle = open_dir_handle(&dir);
+        let _ = fs::remove_dir(&dir);
+        let handle = handle.expect("open temp dir");
+        assert!(!handle.is_name_surrogate().expect("query tag"));
+    }
 }

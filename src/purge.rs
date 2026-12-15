@@ -162,7 +162,14 @@ impl Progress {
 
 /// 一个正在被清空的文件夹。
 struct Node {
+    /// 只用于报错/显示；操作都走句柄与名字。
     path: PathBuf,
+    /// 相对 `parent_dir` 的最后一段名字（遍历起点是 None）。
+    name: Option<Box<[u16]>>,
+    /// 父目录句柄：子节点入队时共享父目录，`empty` 打开自己后立刻释放。
+    parent_dir: Option<Arc<win::Dir>>,
+    /// 本目录已打开的句柄（`empty` 时填充，`done` 取走去删）。
+    dir: Option<Arc<win::Dir>>,
     /// 在 `Queue::nodes` 里的父文件夹下标；遍历起点是 None。
     parent: Option<usize>,
     /// 还没处理完的子文件夹与文件分片数。
@@ -171,10 +178,10 @@ struct Node {
     failed: bool,
 }
 
-/// 一个已打开的父目录：同一目录的文件分片共用它（`Arc<Dir>`），只需打开一次。
+/// 一个已打开的父目录：同一目录的文件分片共用它（`Arc<Dir>`）。
 struct Folder {
     path: PathBuf,
-    dir: Option<Arc<win::Dir>>,
+    dir: Arc<win::Dir>,
 }
 
 enum Task {
@@ -238,6 +245,14 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
     let top = win::verbatim(path).unwrap_or_else(|_| path.to_path_buf());
     let path = top.as_path();
     let mut report = Report::default();
+    // 顶层目录先打开：整棵树都按“父句柄 + 名字”操作，S-2 不再依赖全路径回退。
+    let top_dir = match win::open_top_dir(path) {
+        Ok(dir) => dir,
+        Err(e) => {
+            report.failed.push((win::plain(path), e));
+            return report;
+        }
+    };
     let progress = Arc::new(Progress::default());
     let stop = Arc::new(AtomicBool::new(false));
     let monitor = (!plan.quiet && std::io::IsTerminal::is_terminal(&std::io::stderr())).then(|| {
@@ -263,6 +278,9 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
         queue: Mutex::new(Queue {
             nodes: vec![Node {
                 path: path.to_path_buf(),
+                name: None,
+                parent_dir: None,
+                dir: Some(Arc::new(top_dir)),
                 parent: None,
                 left: 0,
                 failed: false,
@@ -319,7 +337,7 @@ impl Walk<'_> {
             seen += match task {
                 Task::Folder(node) => self.empty(node),
                 Task::Files(node, folder, files) => {
-                    let failed = self.remove(&folder.path, folder.dir.as_deref(), &files);
+                    let failed = self.remove(&folder.dir, &folder.path, &files);
                     drop(folder);
                     self.done(node, failed);
                     files.len()
@@ -387,8 +405,76 @@ impl Walk<'_> {
         if self.is_cancelled() {
             return 0;
         }
-        let path = self.queue.lock().unwrap().nodes[node].path.clone();
-        let children = match win::list(&path) {
+        let (path, name, parent_dir, opened) = {
+            let mut queue = self.queue.lock().unwrap();
+            let n = &mut queue.nodes[node];
+            let path = n.path.clone();
+            let name = n.name.take();
+            let parent_dir = n.parent_dir.take();
+            let opened = n.dir.clone();
+            (path, name, parent_dir, opened)
+        };
+        let dir = match opened {
+            Some(dir) => dir,
+            None => {
+                let (Some(parent), Some(name)) = (parent_dir, name) else {
+                    // 既没有已打开句柄也没有父句柄（不应发生）：按失败向上交还。
+                    self.leave(node, true);
+                    return 0;
+                };
+                let opened = parent.open_child_dir(&name);
+                let dir = match opened {
+                    Ok(dir) => match dir.is_name_surrogate() {
+                        Ok(false) => {
+                            let dir = Arc::new(dir);
+                            // 存回节点：done() 取这个句柄的最后一个引用去删目录本身。
+                            self.queue.lock().unwrap().nodes[node].dir = Some(Arc::clone(&dir));
+                            dir
+                        }
+                        Ok(true) => {
+                            // 枚举后、进入前被换成了 junction / 目录 symlink：只删链接本身。
+                            drop(dir);
+                            let failed = match parent.remove_dir_link(&name) {
+                                Ok(()) => {
+                                    self.progress.note_removal(None);
+                                    self.paced();
+                                    false
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                                Err(e) => {
+                                    self.report(win::plain(&path), e);
+                                    true
+                                }
+                            };
+                            drop(parent);
+                            self.leave(node, failed);
+                            return 0;
+                        }
+                        Err(e) => {
+                            drop(dir);
+                            drop(parent);
+                            self.report(win::plain(&path), e);
+                            self.leave(node, true);
+                            return 0;
+                        }
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        drop(parent);
+                        self.leave(node, false);
+                        return 0;
+                    }
+                    Err(e) => {
+                        drop(parent);
+                        self.report(win::plain(&path), e);
+                        self.leave(node, true);
+                        return 0;
+                    }
+                };
+                drop(parent);
+                dir
+            }
+        };
+        let children = match dir.list() {
             Ok(children) => children,
             Err(e) => {
                 let gone = e.kind() == io::ErrorKind::NotFound;
@@ -400,24 +486,47 @@ impl Walk<'_> {
             }
         };
         let count = children.len();
-        let (folders, files): (Vec<Child>, Vec<Child>) =
-            children.into_iter().partition(|c| c.kind == Kind::Dir);
+        let mut folders = Vec::new();
+        let mut files = Vec::new();
+        let mut links = Vec::new();
+        for child in children {
+            match child.kind {
+                Kind::Dir => folders.push(child),
+                Kind::DirLink => links.push(child),
+                Kind::File => files.push(child),
+            }
+        }
         let mut failed = false;
+        for child in &links {
+            if self.is_cancelled() {
+                break;
+            }
+            if self.one_file_system {
+                continue;
+            }
+            match dir.remove_dir_link(&child.name) {
+                Ok(()) => {
+                    self.progress.note_removal(None);
+                    self.paced();
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    self.report(win::plain(&path.join(child.os_name())), e);
+                    failed = true;
+                }
+            }
+        }
         let mut shares = Vec::new();
-        // 父目录只打开一次：里面的文件都按“句柄 + 名字”删，大目录的分片也共用这个句柄。
-        let handle = if files.is_empty() {
-            None
-        } else {
-            win::open_dir(&path).map(Arc::new)
-        };
         if files.len() < PARALLEL_MIN {
-            failed = self.remove(&path, handle.as_deref(), &files);
+            if !files.is_empty() {
+                failed |= self.remove(&dir, &path, &files);
+            }
         } else {
             // 分片大小随线程上限自适应：线程越多，每片越小；控制在 16..=256。
             let per = (files.len() / (self.most * 8).max(1)).clamp(16, 256);
             let folder = Arc::new(Folder {
                 path: path.clone(),
-                dir: handle.clone(),
+                dir: Arc::clone(&dir),
             });
             let mut iter = files.into_iter();
             loop {
@@ -430,13 +539,18 @@ impl Walk<'_> {
             // 从末尾取，所以先取到的是最前面的那一份。
             shares.reverse();
         }
+        let added = folders.len() + shares.len();
         let mut queue = self.queue.lock().unwrap();
         // 先记上“还有一次待完成”，免得别人在 done 之前就把这个文件夹删了。
-        queue.nodes[node].left = folders.len() + shares.len() + 1;
+        queue.nodes[node].left = added + 1;
         for child in folders.into_iter().rev() {
             let at = queue.nodes.len();
             queue.nodes.push(Node {
                 path: path.join(child.os_name()),
+                name: Some(child.name),
+                // 子目录只带父句柄，自己的句柄等到 empty 时再打开（控制句柄数）。
+                parent_dir: Some(Arc::clone(&dir)),
+                dir: None,
                 parent: Some(node),
                 left: 0,
                 failed: false,
@@ -445,41 +559,29 @@ impl Walk<'_> {
         }
         queue.files.append(&mut shares);
         drop(queue);
-        // 必须在 done() 之前放下本地这份句柄：分片任务各自的 Arc 会在删完后释放，
-        // 小目录这里就是最后一个引用，留着会挡住目录本身的删除。
-        drop(handle);
+        // 本地这份句柄必须在 done() 之前放下；节点里的那份由 done 取走删目录。
+        drop(dir);
         self.changed.notify_all();
         self.done(node, failed);
         count
     }
 
-    fn remove(&self, dir: &Path, handle: Option<&win::Dir>, files: &[Child]) -> bool {
+    /// 删掉 `files` 里的普通文件（都按“父句柄 + 名字”删，失败按规则回退完整路径）。
+    fn remove(&self, dir: &win::Dir, dir_path: &Path, files: &[Child]) -> bool {
         let mut failed = false;
         for child in files {
             if self.is_cancelled() {
                 break;
             }
-            let result = match child.kind {
-                Kind::DirLink => {
-                    if self.one_file_system {
-                        continue;
-                    }
-                    fs::remove_dir(dir.join(child.os_name()))
+            // 删失败只在"相对删除本身走不通"时才按完整路径再来一次：只读文件
+            // （PermissionDenied）要清属性，少数文件系统不支持相对打开时也能照旧删掉。
+            let result = dir.remove_file(&child.name).or_else(|e| {
+                if may_fallback_to_path(&e) {
+                    remove_writable(&dir_path.join(child.os_name()), unlink_file)
+                } else {
+                    Err(e)
                 }
-                Kind::Dir => continue,
-                Kind::File => match handle {
-                    // 删失败只在"相对删除本身走不通"时才按完整路径再来一次：只读文件
-                    // （PermissionDenied）要清属性，少数文件系统不支持相对打开时也能照旧删掉。
-                    Some(handle) => handle.remove_file(&child.name).or_else(|e| {
-                        if may_fallback_to_path(&e) {
-                            remove_writable(&dir.join(child.os_name()), unlink_file)
-                        } else {
-                            Err(e)
-                        }
-                    }),
-                    None => remove_writable(&dir.join(child.os_name()), unlink_file),
-                },
-            };
+            });
             match result {
                 Ok(()) => {
                     self.progress.note_removal(Some(child));
@@ -488,7 +590,7 @@ impl Walk<'_> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
                     // 路径只在真要报错时才拼：成功路径上一个 PathBuf 都不用分配。
-                    self.report(win::plain(&dir.join(child.os_name())), e);
+                    self.report(win::plain(&dir_path.join(child.os_name())), e);
                     failed = true;
                 }
             }
@@ -496,7 +598,7 @@ impl Walk<'_> {
         failed
     }
 
-    /// 文件夹 `node` 里又少了一个待处理项；最后一个处理完的人删掉它，再往上交给父文件夹。
+    /// 文件夹 `node` 里又少了一个待处理项；最后一个处理完的人用句柄删掉它，再往上交给父文件夹。
     fn done(&self, mut node: usize, mut failed: bool) {
         loop {
             let mut queue = self.queue.lock().unwrap();
@@ -512,22 +614,60 @@ impl Walk<'_> {
                 }
                 failed = at.failed;
             }
-            let path = std::mem::take(&mut queue.nodes[node].path);
-            let parent = queue.nodes[node].parent;
+            let n = &mut queue.nodes[node];
+            let path = std::mem::take(&mut n.path);
+            let parent = n.parent;
+            let dir = n.dir.take();
+            n.name = None;
+            n.parent_dir = None;
             drop(queue);
-            match delete_dir(&path) {
-                Ok(()) => {
-                    self.progress.note_removal(None);
-                    self.paced();
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    // 里面已经有报告过的失败，文件夹本身不再报一次。
-                    if !failed {
-                        self.report(win::plain(&path), e);
-                        failed = true;
+            match dir {
+                Some(dir) => match Arc::try_unwrap(dir) {
+                    Ok(dir) => match dir.delete() {
+                        Ok(()) => {
+                            self.progress.note_removal(None);
+                            self.paced();
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            // 里面已经有报告过的失败，文件夹本身不再报一次。
+                            if !failed {
+                                self.report(win::plain(&path), e);
+                                failed = true;
+                            }
+                        }
+                    },
+                    Err(shared) => {
+                        // 正常情况下所有引用在 done 之前都已释放；万一还有，退回完整路径删。
+                        drop(shared);
+                        match delete_dir(&path) {
+                            Ok(()) => {
+                                self.progress.note_removal(None);
+                                self.paced();
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                if !failed {
+                                    self.report(win::plain(&path), e);
+                                    failed = true;
+                                }
+                            }
+                        }
                     }
-                }
+                },
+                None => match delete_dir(&path) {
+                    Ok(()) => {
+                        self.progress.note_removal(None);
+                        self.paced();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        if !failed {
+                            self.report(win::plain(&path), e);
+                            failed = true;
+                        }
+                    }
+                },
             }
             let Some(parent) = parent else { return };
             node = parent;
@@ -535,7 +675,14 @@ impl Walk<'_> {
     }
 
     fn leave(&self, node: usize, failed: bool) {
-        let parent = self.queue.lock().unwrap().nodes[node].parent;
+        let parent = {
+            let mut queue = self.queue.lock().unwrap();
+            let n = &mut queue.nodes[node];
+            n.name = None;
+            n.parent_dir = None;
+            n.dir = None;
+            n.parent
+        };
         if let Some(parent) = parent {
             self.done(parent, failed);
         }
@@ -579,8 +726,8 @@ impl Walk<'_> {
 struct Frame {
     path: PathBuf,
     attrs: u32,
-    /// 这个目录的句柄：里面的文件按“句柄 + 名字”删。
-    handle: Option<win::Dir>,
+    /// 这个目录的句柄：列出子项、删除文件/链接、最后删目录本身都走它。
+    dir: win::Dir,
     children: Vec<Child>,
 }
 
@@ -595,7 +742,14 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
             return false;
         }
     };
-    let children = match win::list(top) {
+    let dir = match win::open_top_dir(top) {
+        Ok(dir) => dir,
+        Err(e) => {
+            sink.failed(top, &e);
+            return false;
+        }
+    };
+    let children = match dir.list() {
         Ok(children) => children,
         Err(e) => {
             sink.failed(top, &e);
@@ -605,7 +759,7 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
     let mut stack: Vec<Frame> = vec![Frame {
         path: top.to_path_buf(),
         attrs,
-        handle: win::open_dir(top),
+        dir,
         children,
     }];
     loop {
@@ -617,12 +771,10 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
         };
         let Some(child) = frame.children.pop() else {
             // 目录空了：询问并删掉它（起点目录也一样，GNU 会问“remove directory”）。
-            let mut frame = stack.pop().unwrap();
-            // 先放手自己开着的句柄，免得挡住目录本身的删除。
-            drop(frame.handle.take());
+            let frame = stack.pop().unwrap();
             if sink.allow(ItemKind::Dir, &frame.path, frame.attrs) {
-                // 只读目录要先清掉只读属性再删（与并行引擎的 done() 一致）。
-                match delete_dir(&frame.path) {
+                // 句柄带 DELETE 权，POSIX 语义下关闭最后一个引用时目录消失。
+                match frame.dir.delete() {
                     Ok(()) => sink.removed(ItemKind::Dir, &frame.path),
                     // 树内条目在遍历期间消失（例如链接目标/并发删除）：与并行引擎一致，静默忽略。
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -637,11 +789,42 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                 if !sink.descend(&path) {
                     continue;
                 }
-                match win::list(&path) {
+                let opened = match frame.dir.open_child_dir(&child.name) {
+                    Ok(dir) => dir,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        sink.failed(&path, &e);
+                        continue;
+                    }
+                };
+                match opened.is_name_surrogate() {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        // 枚举后、进入前被换成链接：只删链接本身，不进入。
+                        drop(opened);
+                        if one_file_system {
+                            continue;
+                        }
+                        if !sink.allow(ItemKind::Link, &path, child.attrs) {
+                            continue;
+                        }
+                        match frame.dir.remove_dir_link(&child.name) {
+                            Ok(()) => sink.removed(ItemKind::Link, &path),
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => sink.failed(&path, &e),
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        sink.failed(&path, &e);
+                        continue;
+                    }
+                }
+                match opened.list() {
                     Ok(children) => stack.push(Frame {
-                        handle: win::open_dir(&path),
                         path,
                         attrs: child.attrs,
+                        dir: opened,
                         children,
                     }),
                     Err(e) => sink.failed(&path, &e),
@@ -655,8 +838,9 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                 if !sink.allow(ItemKind::Link, &path, child.attrs) {
                     continue;
                 }
-                match fs::remove_dir(&path) {
+                match frame.dir.remove_dir_link(&child.name) {
                     Ok(()) => sink.removed(ItemKind::Link, &path),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => sink.failed(&path, &e),
                 }
             }
@@ -664,14 +848,10 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                 if !sink.allow(ItemKind::File, &path, child.attrs) {
                     continue;
                 }
-                let quick = match &frame.handle {
-                    Some(handle) => handle.remove_file(&child.name),
-                    None => fs::remove_file(&path),
-                };
                 // 删失败只在"相对删除本身走不通"时才按完整路径再来一次：只读项
                 // （未加 -f 时 Sink 已经问过）清属性后再删，少数不支持相对打开的文件系统
                 // 也照旧能删；NotFound/共享冲突直接上报，不回退跟随重解析点。
-                let result = quick.or_else(|e| {
+                let result = frame.dir.remove_file(&child.name).or_else(|e| {
                     if may_fallback_to_path(&e) {
                         delete_file(&path)
                     } else {
