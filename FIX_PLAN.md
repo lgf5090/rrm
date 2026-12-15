@@ -905,7 +905,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **进度记录**：2026-12-15 完成。`win` 新增 `is_cloud_tag`（高 16 位 0x9000）、`attribute_tag(path)`（`CreateFileW(0, 全共享, OPEN_EXISTING, BACKUP_SEMANTICS|OPEN_REPARSE_POINT)` + `GetFileInformationByHandleEx(9)`，非重解析 tag=0）；`purge::ItemKind::of(attrs, tag)` 仅在 `is_link_tag` 时为 Link，WOF/OneDrive/ProjFS 保持 File/Dir；`main::remove_operand`/`fast_dir_root` 改用 `attribute_tag`；`recycle` 拒绝 name-surrogate 链接与云占位符（WOF 放行）。`win::list` 在 T2.7 已用 `ea_size` 的 name-surrogate 位。
   - 单测：`link_tags_are_recognized_by_the_name_surrogate_bit` 补充 tag=0；新增 `cloud_tags_are_recognized`、`attribute_tag_of_a_plain_file_reports_no_reparse_tag`、`non_surrogate_reparse_points_keep_their_file_or_dir_kind`。本机无 OneDrive/ReFS 卷，云占位符/OneDrive 手工验证未做；junction 用例全过。`cargo test` 128 passed，clippy 干净。
 
-### T3.2 `--one-file-system` 语义与提示（F-7） `[ ]`
+### T3.2 `--one-file-system` 语义与提示（F-7） `[x]`
 
 - **优先级/预计/依赖**：P1 / 3h / T3.1 ｜ **对应报告**：F-7
 - **改法**：
@@ -915,7 +915,8 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   4. README 第 56、134 行与帮助文本同步修改（删除"连链接也不删"的过度声明）。
 - **验收标准**：`--one-file-system` 下同卷 junction 树可完整删除；跨卷挂载点被跳过且提示；不开启时行为不变。
 - **新增测试**：`rm_links.rs`：同卷 junction + `--one-file-system` 成功；跨卷挂载点测试若无法创建（需管理员 `mountvol`）则跳过并在注释说明。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`Child` 增 `reparse_tag`（非重解析点 0）；`win` 新增 `IO_REPARSE_TAG_MOUNT_POINT`、`volume_name_of_root`、`mount_target_volume`（`plain` 后补 `\` 调 `GetVolumeNameForVolumeMountPointW`）、`is_other_volume_mount(link, tag, root_volume)`（仅 `tag == MOUNT_POINT` 且能取到根卷/目标卷且不同才跳过）；`Walk` 增 `root_volume`（多根取第一个成功根），并行/顺序引擎的 `DirLink` 分支不再一律跳过，仅跨卷挂载点打印 `rrm: skipping '<path>', since it's on a different device` 并保留；同卷 junction/目录符号链接照常只删链接本身；竞态被替换为链接的目录也查 `attribute_tag` 复核。README/HELP 同步修正“连链接也不删”的过度声明。
+  - 测试：`rm_links.rs` 原 `one_file_system_keeps_junctions_alone` 改为 `one_file_system_still_removes_same_volume_junctions`（同卷 junction 树完整删除且目标完好）；新增 `only_mount_point_tags_need_a_volume_check` 单测（symlink tag 不比较卷、目标卷取不到按链接删除）。本机无第二卷/管理员 `mountvol`，跨卷挂载点真实创建跳过并在测试注释说明。`cargo test --test rm_links --test rm_engine` 全过，clippy 干净。
 
 ### T3.3 询问措辞（F-8） `[ ]`
 

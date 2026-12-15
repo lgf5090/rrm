@@ -48,8 +48,9 @@ fn a_dangling_junction_is_removed_as_a_link() {
 }
 
 #[test]
-fn one_file_system_keeps_junctions_alone() {
-    let sb = Sandbox::new("one-fs");
+fn one_file_system_still_removes_same_volume_junctions() {
+    // 同卷 junction 不跨卷，只删链接本身；--one-file-system 不再把它整个跳过。
+    let sb = Sandbox::new("one-fs-same");
     sb.file("target/keep.txt", "keep");
     sb.file("d/a.txt", "a");
     let target = sb.path("target");
@@ -60,12 +61,14 @@ fn one_file_system_keeps_junctions_alone() {
         &["-rf", "--one-file-system", sb.path("d").to_string_lossy().as_ref()],
         None,
     );
-    // 链接被跳过，目录因此不空：rm 报告删不掉。
-    assert_eq!(out.status, 1, "{}", out.stderr);
-    assert!(out.stderr_has("Directory not empty"), "{}", out.stderr);
-    assert!(sb.exists("d/mounted"));
-    assert!(sb.exists("target/keep.txt"));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d"));
+    assert!(sb.exists("target/keep.txt"), "目标必须完好");
 }
+
+// 跨卷挂载点需要管理员用 mountvol 挂载另一个卷，普通测试环境无法稳定创建，
+// 因此只对纯判定（is_other_volume_mount 的 tag 门槛与取不到卷时的回退）做单测，
+// 跨卷跳过路径由代码审阅覆盖。
 
 #[test]
 fn a_link_inside_a_tree_is_counted_before_the_folder_goes() {

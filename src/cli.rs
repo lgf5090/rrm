@@ -14,7 +14,7 @@ pub const HELP: &str = "\
       --interactive[=WHEN]
                         按 WHEN 决定何时询问：never、once（等于 -I）、
                         always（等于 -i）；不带 WHEN 时等于 always
-      --one-file-system 递归时跳过与起始参数不在同一个文件系统上的目录
+      --one-file-system 递归时跳过挂载到其他卷的目录挂载点（同卷链接只删链接本身）
       --no-preserve-root
                         不特殊对待卷根
       --preserve-root   不删除卷根（默认）

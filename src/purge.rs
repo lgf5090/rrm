@@ -249,6 +249,8 @@ struct Walk<'a> {
     progress: &'a Progress,
     across: bool,
     one_file_system: bool,
+    /// `--one-file-system` 时起始卷的 GUID 名（多个根取第一个成功打开的卷）。
+    root_volume: Option<String>,
     pace: &'a Pace,
     most: usize,
 }
@@ -322,6 +324,10 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
 
     let pace = Pace::new();
     let across = nodes.first().is_some_and(|node| win::is_solid(&node.path));
+    let root_volume = plan
+        .one_file_system
+        .then(|| nodes.first().and_then(|node| win::volume_name_of_root(&node.path)))
+        .flatten();
     let walk = Walk {
         queue: Mutex::new(Queue {
             nodes,
@@ -333,6 +339,7 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
         progress: &progress,
         across,
         one_file_system: plan.one_file_system,
+        root_volume,
         pace: &pace,
         most: plan.threads.clamp(1, 32),
     };
@@ -545,8 +552,18 @@ impl Walk<'_> {
             if self.is_cancelled() {
                 break;
             }
-            if self.one_file_system {
-                continue;
+            // --one-file-system 只跳过挂到其他卷的目录挂载点；同卷 junction / 目录符号链接
+            // 本来就不跨卷，照常只删链接本身。
+            if self.one_file_system && child.reparse_tag == win::IO_REPARSE_TAG_MOUNT_POINT {
+                let full = path.join(child.os_name());
+                if win::is_other_volume_mount(&full, child.reparse_tag, self.root_volume.as_deref())
+                {
+                    eprintln!(
+                        "rrm: skipping '{}', since it's on a different device",
+                        win::plain(&full).display()
+                    );
+                    continue;
+                }
             }
             match dir.remove_dir_link(&child.name) {
                 Ok(()) => {
@@ -834,6 +851,9 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
             return false;
         }
     };
+    let root_volume = one_file_system
+        .then(|| win::volume_name_of_root(top))
+        .flatten();
     let mut stack: Vec<Frame> = vec![Frame {
         path: top.to_path_buf(),
         attrs,
@@ -880,7 +900,14 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                     Ok(true) => {
                         // 枚举后、进入前被换成链接：只删链接本身，不进入。
                         drop(opened);
-                        if one_file_system {
+                        let tag = win::attribute_tag(&path).map_or(0, |(_, tag)| tag);
+                        if one_file_system
+                            && win::is_other_volume_mount(&path, tag, root_volume.as_deref())
+                        {
+                            eprintln!(
+                                "rrm: skipping '{}', since it's on a different device",
+                                win::plain(&path).display()
+                            );
                             continue;
                         }
                         if !sink.allow(ItemKind::Link, &path, child.attrs) {
@@ -909,8 +936,15 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                 }
             }
             Kind::DirLink => {
-                // --one-file-system：链接与挂载点不跨过去，也不删。
-                if one_file_system {
+                // --one-file-system：只跳过挂到其他卷的目录挂载点；同卷 junction / 目录
+                // 符号链接照常只删链接本身。
+                if one_file_system
+                    && win::is_other_volume_mount(&path, child.reparse_tag, root_volume.as_deref())
+                {
+                    eprintln!(
+                        "rrm: skipping '{}', since it's on a different device",
+                        win::plain(&path).display()
+                    );
                     continue;
                 }
                 if !sink.allow(ItemKind::Link, &path, child.attrs) {

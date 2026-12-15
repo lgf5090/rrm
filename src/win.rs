@@ -69,6 +69,8 @@ const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
 const STATUS_NO_SUCH_FILE: i32 = 0xC000_000F_u32 as i32;
 /// name-surrogate（symlink / junction / mount point）重解析 tag 都带这一位。
 const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+/// 目录 junction / 卷挂载点的重解析 tag（与目录符号链接 0xA000000C 区分）。
+pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const NOT_FOUND_ATTRIBUTES: u32 = u32::MAX;
 
 #[repr(C)]
@@ -295,6 +297,8 @@ pub struct Child {
     pub attrs: u32,
     pub size: u64,
     pub kind: Kind,
+    /// 重解析 tag（非重解析点为 0）；`--one-file-system` 用 MOUNT_POINT 判定跨卷挂载点。
+    pub reparse_tag: u32,
 }
 
 impl Child {
@@ -697,6 +701,11 @@ impl Dir {
                         attrs,
                         size: info.end_of_file as u64,
                         kind,
+                        reparse_tag: if attrs & ATTR_REPARSE != 0 {
+                            info.ea_size
+                        } else {
+                            0
+                        },
                     });
                 }
                 let step = info.next_entry_offset as usize;
@@ -925,6 +934,43 @@ fn volume_name(root: &Path) -> Option<String> {
     // SAFETY: root 以 0 结尾；name 是可写出参，长度一同传入。
     let ok = unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) };
     (ok != 0).then(|| String::from_utf16_lossy(&name).trim_end_matches('\0').to_owned())
+}
+
+/// `path` 所在卷的 GUID 名（用于 `--one-file-system` 记录起始卷）。
+pub fn volume_name_of_root(path: &Path) -> Option<String> {
+    let root = drive_root(path)?;
+    volume_name(&root)
+}
+
+/// 目录挂载点 `link` 指向的卷名（`GetVolumeNameForVolumeMountPointW` 对链接路径 + `\`）。
+fn mount_target_volume(link: &Path) -> Option<String> {
+    let plain = plain(link);
+    let mut text = plain.to_string_lossy().into_owned();
+    if !text.ends_with('\\') {
+        text.push('\\');
+    }
+    let name = wide_str(&text);
+    let mut volume = [0u16; 64];
+    // SAFETY: name 以 0 结尾；volume 是可写出参，长度一同传入。
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(name.as_ptr(), volume.as_mut_ptr(), volume.len() as u32)
+    };
+    (ok != 0).then(|| String::from_utf16_lossy(&volume).trim_end_matches('\0').to_owned())
+}
+
+/// `link` 是 MOUNT_POINT 且指向与起始卷不同的卷时返回 true（`--one-file-system` 跳过它）。
+/// 目录 symlink 或取不到目标卷时一律按链接本身删除。
+pub fn is_other_volume_mount(link: &Path, tag: u32, root_volume: Option<&str>) -> bool {
+    if tag != IO_REPARSE_TAG_MOUNT_POINT {
+        return false;
+    }
+    let Some(root) = root_volume else {
+        return false;
+    };
+    match mount_target_volume(link) {
+        Some(target) => !target.eq_ignore_ascii_case(root),
+        None => false,
+    }
 }
 
 /// 每个卷是否“无寻道代价”（SSD）。只问一次，硬件属性在进程内不变。
@@ -1350,6 +1396,22 @@ mod tests {
         assert!(!is_link_tag(ATTR_REPARSE, 0x8000_0017)); // WOF
         assert!(!is_link_tag(0, 0xA000_0003));
         assert!(!is_link_tag(ATTR_REPARSE, 0)); // 普通重解析点 tag 0
+    }
+
+    #[test]
+    fn only_mount_point_tags_need_a_volume_check() {
+        // 目录 symlink 永不跨卷；非 MOUNT_POINT tag 不做卷比较。
+        assert!(!is_other_volume_mount(
+            Path::new(r"C://nonexistent-rrm-link"),
+            0xA000_000C,
+            Some(r"\\?\Volume{00000000-0000-0000-0000-000000000000}")
+        ));
+        // 目标卷取不到时按链接删除，不误跳过。
+        assert!(!is_other_volume_mount(
+            Path::new(r"C://nonexistent-rrm-link"),
+            IO_REPARSE_TAG_MOUNT_POINT,
+            Some(r"\\?\Volume{00000000-0000-0000-0000-000000000000}")
+        ));
     }
 
     #[test]
