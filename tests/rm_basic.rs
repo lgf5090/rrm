@@ -126,6 +126,23 @@ fn dir_flag_removes_empty_directories_only() {
 }
 
 #[test]
+fn dir_flag_does_not_clear_readonly_on_a_non_empty_directory() {
+    let sb = Sandbox::new("dir-flag-readonly-nonempty");
+    let file = sb.file("d/keep.txt", "x");
+    let dir = file.parent().unwrap().to_path_buf();
+    sb.read_only(&dir);
+
+    let out = run(&["-d", "-f", dir.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    assert!(out.stderr_has("Directory not empty"), "{}", out.stderr);
+    assert!(file.exists());
+    assert!(
+        std::fs::metadata(&dir).unwrap().permissions().readonly(),
+        "失败的 -d 不能清掉只读属性"
+    );
+}
+
+#[test]
 fn dir_flag_with_recycle_refuses_a_non_empty_directory() {
     // 检查发生在进回收站之前，不会触碰真实回收站。
     let sb = Sandbox::new("dir-recycle-nonempty");

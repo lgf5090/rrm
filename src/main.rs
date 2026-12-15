@@ -383,27 +383,28 @@ fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::B
         return 1;
     }
     if !options.recursive {
-        // -d：只删空目录。
+        // -d：只删空目录。先判空再走清只读属性/删除，避免非空只读目录被
+        // remove_writable 清掉 R 属性后才报 Directory not empty。
         if !allow(map, kind, &path, attrs, options) {
             return 0;
         }
-        if let Some(batch) = batch {
-            // 回收站路径同样要检查空目录：否则会把整棵非空目录移进回收站。
-            match dir_is_empty(&native) {
-                Ok(true) => return recycle_one(map, &path, batch, options),
-                Ok(false) => {
-                    eprintln!(
-                        "{}: cannot remove {}: Directory not empty",
-                        prog(),
-                        quote(&map.show(&path))
-                    );
-                    return 1;
-                }
-                Err(e) => {
-                    report(map, &path, &e);
-                    return 1;
-                }
+        match dir_is_empty(&native) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!(
+                    "{}: cannot remove {}: Directory not empty",
+                    prog(),
+                    quote(&map.show(&path))
+                );
+                return 1;
             }
+            Err(e) => {
+                report(map, &path, &e);
+                return 1;
+            }
+        }
+        if let Some(batch) = batch {
+            return recycle_one(map, &path, batch, options);
         }
         return match purge::delete_dir(&native) {
             Ok(()) => {

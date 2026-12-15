@@ -35,6 +35,27 @@ fn recursive_removes_the_link_but_not_what_it_points_at() {
 }
 
 #[test]
+fn trailing_separator_on_a_junction_removes_only_the_link() {
+    // 与 GNU rm 的差异：GNU 的尾斜杠会跟随 junction 清空目标；rrm 始终只删链接。
+    for (tag, sep) in [("backslash", '\\'), ("slash", '/')] {
+        let sb = Sandbox::new(&format!("junction-trailing-{tag}"));
+        sb.file("target/keep.txt", "keep");
+        let target = sb.path("target");
+        let link = sb.path("link");
+        junction(&link, &target).unwrap();
+        let arg = format!("{}{sep}", link.display());
+
+        let out = run(&["-rf", arg.as_str()], None);
+        assert_eq!(out.status, 0, "{tag}: {}", out.stderr);
+        assert!(sb.exists("target/keep.txt"), "{tag}: 链接目标必须完好");
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "{tag}: junction 本身应被删除"
+        );
+    }
+}
+
+#[test]
 fn a_dangling_junction_is_removed_as_a_link() {
     let sb = Sandbox::new("dangling");
     let gone = sb.dir("gone");

@@ -140,7 +140,8 @@ rrm: it is dangerous to operate recursively on 'C:\'
 - `rm -r .`、`rm -r ..`、`rm -r a/.` 一律拒绝（按**操作数原文**判断，不做规范化）。
 - `--preserve-root`（默认）：递归操作卷根（`C:\`）会被拒绝，需显式 `--no-preserve-root`；
   `--preserve-root=all` 时连挂载到其他卷的目录挂载点也一并拒绝。
-- 链接、junction、挂载点只删链接本身，从不跟随；`--one-file-system` 时跳过挂到其他卷的挂载点（同卷 junction/目录符号链接照常只删链接）。
+- 链接、junction、挂载点只删链接本身，从不跟随（即使写成 `link\` 或 `link/`）；`--one-file-system` 时跳过挂到其他卷的挂载点（同卷 junction/目录符号链接照常只删链接）。
+- 裸 `/`（以及 `//`、`///`）不会被猜成 WSL/Git Bash 根目录而是报错，降低 `rm -rf "$EMPTY/"` 一类空变量事故的风险。
 - 路径统一转成 `\\?\` 形式再操作：超过 260 字符的长路径、行尾点/空格、`con`、`nul`
   这类名字都能处理。
 
@@ -207,10 +208,11 @@ rrm --recycle -v f.txt
 
 - 默认**永久删除**，与 `rm` 一致；回收站是额外开关 `--recycle`。
 - 多了 `-h`（`rm` 只有 `--help`）、`-j`、`-q`、`--recycle`。
-- `--one-file-system` 对 Windows 的含义是“不跨入链接/挂载点”，而且不删链接本身。
+- `--one-file-system` 递归时跳过挂到其他卷的目录挂载点（提示并保留）；同卷 junction/目录符号链接照常只删链接。
+- 写成 `link\` / `link/` 的目录链接或 junction：GNU `rm` 在 Windows 上会沿尾斜杠进入并清空目标，rrm 始终只删除链接本身（更安全，不跟随重解析点）。
 - 不实现 `--help` 的 info/man 页跳转；帮助直接打印。
 - 不实现 `--verbose` 之外的进度条、不实现 `--interactive=once` 的本地化文案。
-- 询问的肯定回答接受 `y` / `yes`（不区分大小写），不读取 locale 的 yesexpr。
+- 询问的肯定回答按 GNU `rpmatch` 口径接受以 `y` / `Y` 开头的回答（如 `y`、`yes`、`yeah`），不读取 locale 的 yesexpr。
 
 ## 测试
 

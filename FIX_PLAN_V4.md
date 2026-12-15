@@ -37,9 +37,10 @@
   - `ask()` 按 GNU `rpmatch` 口径接受 `y`/`Y` 前缀（`yeah` 也算肯定）。
   - `--interactive` 增加 `yes/no/none`（可含无歧义前缀），`--preserve-root` 非法值文案 GNU 风格并列出合法值；单测/集成测试。
   - 验证：`rm_interactive` 13 passed；`--bin rrm` 54 passed（新增别名/前缀/歧义单测）；clippy 干净。
-- [ ] **T1.6 FN-8 + FN-13**：
+- [x] **T1.6 FN-8 + FN-13**：
   - `-d` 非空只读目录：先判空（在 allow 之后）再走清只读逻辑，失败不修改只读属性；测试属性保持。
   - 锁定 `link\`/`link/` 安全行为（rrm 只删链接不碰目标）测试 + README 差异说明；README 点名裸 `/` 保护。
+  - 验证：`rm_basic` 28 passed、`rm_links` 7 passed；clippy 干净；顺带修正 README 旧的 `--one-file-system`/应答描述。
 
 ### 阶段 P1：核心性能与多根/顺序引擎语义
 
