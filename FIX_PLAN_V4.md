@@ -33,9 +33,10 @@
   - `user_sid` 改用对齐 `Vec<u64>` 缓冲，循环处理 `ERROR_INSUFFICIENT_BUFFER`；确保 token 全路径关闭。
   - `nt_open_relative` 长度改 `u16::try_from`，超长返回错误而非 release 截断。
   - 验证：`cargo test --bin rrm` 53 passed（新增长度边界单测）；clippy 干净。
-- [ ] **T1.5 FN-11 + FN-12 交互/选项对齐**：
+- [x] **T1.5 FN-11 + FN-12 交互/选项对齐**：
   - `ask()` 按 GNU `rpmatch` 口径接受 `y`/`Y` 前缀（`yeah` 也算肯定）。
   - `--interactive` 增加 `yes/no/none`（可含无歧义前缀），`--preserve-root` 非法值文案 GNU 风格并列出合法值；单测/集成测试。
+  - 验证：`rm_interactive` 13 passed；`--bin rrm` 54 passed（新增别名/前缀/歧义单测）；clippy 干净。
 - [ ] **T1.6 FN-8 + FN-13**：
   - `-d` 非空只读目录：先判空（在 allow 之后）再走清只读逻辑，失败不修改只读属性；测试属性保持。
   - 锁定 `link\`/`link/` 安全行为（rrm 只删链接不碰目标）测试 + README 差异说明；README 点名裸 `/` 保护。

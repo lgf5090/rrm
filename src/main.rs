@@ -620,10 +620,7 @@ fn ask(question: &str) -> bool {
     let mut answer = String::new();
     match io::stdin().read_line(&mut answer) {
         Ok(0) | Err(_) => false,
-        Ok(_) => {
-            let answer = answer.trim();
-            answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
-        }
+        Ok(_) => answer.trim_start().starts_with(['y', 'Y']),
     }
 }
 

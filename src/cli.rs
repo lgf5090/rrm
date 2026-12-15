@@ -178,7 +178,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(prog: &str, args: I) -> Result<Pa
                         Some("all") => PreserveRoot::All,
                         Some(other) => {
                             return Err(format!(
-                                "{prog}: invalid argument '{other}' for '--preserve-root'"
+                                "{prog}: unrecognized '--preserve-root' argument: '{other}'\nValid arguments are:\n  - 'all'"
                             ));
                         }
                     };
@@ -198,14 +198,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(prog: &str, args: I) -> Result<Pa
                 "interactive" => {
                     options.interactive = match value {
                         None => Interactive::Always,
-                        Some("never") => Interactive::Never,
-                        Some("once") => Interactive::Once,
-                        Some("always") => Interactive::Always,
-                        Some(other) => {
-                            return Err(format!(
-                                "{prog}: invalid argument '{other}' for '--interactive'"
-                            ));
-                        }
+                        Some(value) => parse_interactive(prog, value)?,
                     };
                 }
                 "threads" => {
@@ -303,6 +296,34 @@ fn next_value<I: Iterator<Item = OsString>>(
         .ok_or_else(|| format!("{prog}: option '{option}' requires an argument"))
 }
 
+/// `--interactive=WHEN` 的 GNU 兼容取值与无歧义前缀。
+fn parse_interactive(prog: &str, value: &str) -> Result<Interactive, String> {
+    const TABLE: &[(&str, Interactive)] = &[
+        ("never", Interactive::Never),
+        ("no", Interactive::Never),
+        ("none", Interactive::Never),
+        ("once", Interactive::Once),
+        ("always", Interactive::Always),
+        ("yes", Interactive::Always),
+    ];
+    if let Some((_, interactive)) = TABLE.iter().find(|(name, _)| *name == value) {
+        return Ok(*interactive);
+    }
+    let mut matches = TABLE
+        .iter()
+        .filter(|(name, _)| name.starts_with(value))
+        .map(|(_, interactive)| *interactive);
+    match (matches.next(), matches.next()) {
+        (Some(one), None) => Ok(one),
+        (Some(_), Some(_)) => Err(format!(
+            "{prog}: ambiguous argument '{value}' for '--interactive'\nValid arguments are: never, no, none, once, always, yes"
+        )),
+        (None, _) => Err(format!(
+            "{prog}: invalid argument '{value}' for '--interactive'\nValid arguments are: never, no, none, once, always, yes"
+        )),
+    }
+}
+
 fn parse_threads(prog: &str, value: &str) -> Result<usize, String> {
     match value.parse::<usize>() {
         Ok(n) if (1..=32).contains(&n) => Ok(n),
@@ -358,6 +379,29 @@ mod tests {
         );
         assert_eq!(options(&["-I", "x"]).interactive, Interactive::Once);
         assert!(parse_args(&["--interactive=sometimes"]).is_err());
+    }
+
+    #[test]
+    fn interactive_accepts_gnu_aliases_and_unambiguous_prefixes() {
+        for (value, expected) in [
+            ("yes", Interactive::Always),
+            ("ye", Interactive::Always),
+            ("no", Interactive::Never),
+            ("none", Interactive::Never),
+            ("ne", Interactive::Never),
+            ("onc", Interactive::Once),
+        ] {
+            let arg = format!("--interactive={value}");
+            assert_eq!(
+                options(&[arg.as_str(), "x"]).interactive,
+                expected,
+                "{value}"
+            );
+        }
+        let err = parse_args(&["--interactive=n", "x"]).err().unwrap();
+        assert!(err.contains("ambiguous"), "{err}");
+        let err = parse_args(&["--interactive=bogus", "x"]).err().unwrap();
+        assert!(err.contains("Valid arguments are"), "{err}");
     }
 
     #[test]

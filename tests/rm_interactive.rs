@@ -151,6 +151,41 @@ fn interactive_long_form_matches_short() {
 }
 
 #[test]
+fn interactive_accepts_any_word_starting_with_y() {
+    // GNU rpmatch 在 POSIX locale 下按 ^[yY] 判断，yeah 也算肯定。
+    let sb = Sandbox::new("interactive-yeah");
+    let file = sb.file("a.txt", "x");
+    let out = run(&["-i", file.to_string_lossy().as_ref()], Some("yeah\n"));
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!file.exists(), "yeah 应被视为肯定回答");
+}
+
+#[test]
+fn interactive_long_form_accepts_yes_and_no_aliases() {
+    let sb = Sandbox::new("interactive-alias");
+    let no = sb.file("no.txt", "x");
+    let out = run(
+        &["--interactive=no", no.to_string_lossy().as_ref()],
+        Some("n\n"),
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!no.exists(), "--interactive=no 不应询问");
+
+    let yes = sb.file("yes.txt", "x");
+    let out = run(
+        &["--interactive=yes", yes.to_string_lossy().as_ref()],
+        Some("y\n"),
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(out.stderr_has("remove regular file"), "{}", out.stderr);
+    assert!(!yes.exists());
+
+    let bad = run(&["--interactive=bogus", "whatever"], None);
+    assert_eq!(bad.status, 1);
+    assert!(bad.stderr.contains("Valid arguments are"), "{}", bad.stderr);
+}
+
+#[test]
 fn i_empty_file_says_regular_empty_file() {
     let sb = Sandbox::new("i-empty");
     let file = sb.file("empty.txt", "");
