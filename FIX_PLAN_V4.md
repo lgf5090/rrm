@@ -100,18 +100,23 @@
 - [x] **T4.1 SEC-1 移除递归全路径回退**：句柄清只读 + 重试；`Arc::try_unwrap` 失败不 `delete_dir(&path)`；需专项测试。
   - 实现：`win::clear_readonly_handle`（`NtQueryInformationFile`/`NtSetInformationFile` FileBasicInformation 在已开句柄上清只读）；`Dir::remove_file` 在 PermissionDenied/50/87 时清只读并重试；删除并行/顺序引擎的 `or_else` 全路径回退与 `may_fallback_to_path`；`done()` 的 Arc 失败/无句柄分支改为报错，不再 `delete_dir(&path)`。
   - 验证：`--bin rrm` 54（移除旧回退单测）、`rm_basic` 28、`rm_engine` 8（含只读负载/共享删除/锁文件）passed；clippy 干净。
-- [ ] **T4.2 SEC-2 顶层祖先 TOCTOU**：提权时最终路径比对或文档威胁模型。
-- [ ] **T4.3 PF-7 Node 懒路径/槽位复用、PF-8 调速对照、PF-9 流式枚举、SEC-8 备份语义**：实验/条件项，至少记录复现方法与不做理由。
-- [ ] **T4.4 FN-4 后半：`mount_target_volume` 长路径/verbatim 查询**：改用 `\\?\` 候选或句柄解析挂载目标，失败时 fail-closed（跳过并提示）；需跨卷 junction 门控测试验证。
+- [x] **T4.2 SEC-2 顶层祖先 TOCTOU**：提权时最终路径比对或文档威胁模型。
+  - 本轮选择文档化边界：README 安全护栏新增“祖先路径仍按普通 Win32 路径解析，提权/共享目录需限制父目录 ACL”的威胁模型说明；完整句柄链/提权最终路径比对未实现（保留为后续加固）。
+- [-] **T4.3 PF-7 Node 懒路径/槽位复用、PF-8 调速对照、PF-9 流式枚举、SEC-8 备份语义**：延后（不改）。理由：PF-7/PF-9 属结构性/极端目录优化，需专门深层/百万文件语料；PF-8 必须用 `RRM_PACE=fixed` 做多轮对照实验，当前主机高噪声无法定论；SEC-8 需启用备份特权的令牌实测后才改，本轮仅保留代码事实（`FILE_OPEN_FOR_BACKUP_INTENT` 仍在 `open_child_dir`/`remove_dir_link`，顶层 `BACKUP_SEMANTICS` 必须保留）。
+- [~] **T4.4 FN-4 后半：`mount_target_volume` 长路径/verbatim 查询**：部分完成，最终方案延后。
   - 进展：`mount_target_volume` 先试保留 `\\?\` 形式再退回普通路径；实测 `GetVolumeNameForVolumeMountPointW` 对普通同卷目录 junction 在两种写法下都返回 ERROR_INVALID_PARAMETER（87），不能简单 fail-closed（会误跳过同卷链接）。最终方案需用 `FSCTL_GET_REPARSE_POINT` 解析 substitute name 再判断卷；本轮未完成，保留 `None => false` 并记录风险。
-- [ ] **T4.5 ENG-5 完整 `Target` 单入口重构**：合并 `fast`/`Plan` 条件与重复 `fast_dir_root` 调用（消除目录批次后文件操作数剩余的第 3 次 CREATE），作为后续改动前置；纯重构，需 152+ 测试全绿。
-- [ ] **T4.6 FN-9 其余文案**：路径映射/回收站中文错误统一英文 rm 风格（可选 `RRM_LANG=zh`）；多根批次错误按 `(root_index, path)` 排序。
-- [ ] **T4.7 PF-6 进阶**：`tree_size` 并行只读扫描（复用 Walk 或独立工作池）与 size-only 迭代器（不物化文件名）；ACL 只读子目录门控测试。
-- [ ] **T4.8 ENG-1 进阶**：基准 A/B 交替、node_modules/大量文件操作数/`--recycle` 语料、Defender/系统负载采集、`RRM_STATS` 原子计数器（open/list/set_disp/fallback/wakes/pace）。
-- [ ] **T4.9 PF-5 剩余**：TTY 无 `-f` 的并行→只读交接（保证提示顺序/退出码与 Git rm 一致）；顺序路径逐条显示分配优化（缓存根显示前缀/复用缓冲）。
+- [-] **T4.5 ENG-5 完整 `Target` 单入口重构**：延后。当前已完成 PF-3 核心收益（`-f` 2→1、`-rf` 5→2 CREATE）且 167 测试全绿；剩余“目录批次后的文件第 3 次 CREATE”与 `fast`/`Plan` 重复属结构性清理，单独大重构风险高、收益小，留作后续纯重构 PR。
+- [-] **T4.6 FN-9 其余文案**：延后。高频 Win32 码/锁文件/空操作数与 `(os error N)` 已修；剩余路径映射/回收站中文提示与多根错误排序属低优先级文案统一。
+- [-] **T4.7 PF-6 进阶**：延后。已完成只读打开、懒打开栈、线程本地枚举缓冲与 sid 复用；并行 `tree_size`/size-only 迭代器需要额外并发设计与 ACL 实测环境，未在无真实回收站 ACL 条件下盲改。
+- [-] **T4.8 ENG-1 进阶**：延后。已落严格退出码、3 trials、MAD/min、子进程 CPU、dirs 语料与 cmd 基线；A/B 交替、更多语料、Defender/负载与 `RRM_STATS` 需较长基准会话，本轮未跑整套基准。
+- [-] **T4.9 PF-5 剩余**：延后。已实现并行 `-v`（行集合等价、完成顺序输出）；TTY 无 `-f` 的并行→只读交接涉及提示顺序/退出码竞态，需专门 ConPTY/差分测试，避免未验证改动破坏交互语义。
 
 ## 2. 决策与验证记录
 
 | 日期 | 任务 | 决策/验证 |
 |---|---|---|
 | 2026-12-16 | D-0 | 基线：`cargo test --quiet` 152 passed；`cargo clippy --all-targets -- -D warnings` 干净；release 470,016 B。 |
+| 2026-12-16 | T2.3 | 实测 Git rm：拒绝文件仍追问父目录；拒绝子目录/descend 不追问祖先 → 区分 `failed` 与 `blocked`，不把拒绝文件设 blocked。 |
+| 2026-12-16 | T2.4 | `dir_parallel_allowed` 仅 `seek_penalty==Some(true)` 关闭目录并行；多根按 `(across, root_volume)` 分组；`across=false` 只剩目录时保留 `notify_all` 防丢唤醒。 |
+| 2026-12-16 | T4.4 | 实测 `GetVolumeNameForVolumeMountPointW` 对同卷目录 junction 返回 87，不能用失败=fail-closed；需 FSCTL 解析，保留旧行为。 |
+| 2026-12-16 | 最终 | 全量 `cargo test` **166 passed**（54+28+23+8+13+18+7+14+1；比 T3.4 时少 1 个被删除的回退单测）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check`、`python -m py_compile scripts/bench.py` 均通过；源代码零第三方依赖不变。 |
