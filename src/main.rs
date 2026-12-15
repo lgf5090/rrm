@@ -204,7 +204,18 @@ fn remove_operand(
             return 0;
         }
         if let Some(batch) = batch {
-            return recycle_one(map, &path, batch, options);
+            // 回收站路径同样要检查空目录：否则会把整棵非空目录移进回收站。
+            match dir_is_empty(&native) {
+                Ok(true) => return recycle_one(map, &path, batch, options),
+                Ok(false) => {
+                    eprintln!("rrm: cannot remove '{}': Directory not empty", map.show(&path));
+                    return 1;
+                }
+                Err(e) => {
+                    report(map, &path, &e);
+                    return 1;
+                }
+            }
         }
         return match fs::remove_dir(&native) {
             Ok(()) => {
@@ -395,6 +406,11 @@ fn ask(question: &str) -> bool {
 
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 目录是否为空（只读一个条目即返回）。
+fn dir_is_empty(native: &Path) -> io::Result<bool> {
+    Ok(fs::read_dir(native)?.next().is_none())
 }
 
 /// 操作数是否等价于 `.` 或 `..`（按 Win32 归一化规则判断，而不是只看原文）。

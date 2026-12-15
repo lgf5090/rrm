@@ -96,6 +96,18 @@ fn dir_flag_removes_empty_directories_only() {
 }
 
 #[test]
+fn dir_flag_with_recycle_refuses_a_non_empty_directory() {
+    // 检查发生在进回收站之前，不会触碰真实回收站。
+    let sb = Sandbox::new("dir-recycle-nonempty");
+    let file = sb.file("d/a.txt", "x");
+    let dir = file.parent().unwrap().to_path_buf();
+    let out = run(&["-d", "--recycle", dir.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    assert!(out.stderr_has("Directory not empty"), "{}", out.stderr);
+    assert!(file.exists(), "非空目录不该被移进回收站");
+}
+
+#[test]
 fn verbose_says_what_was_removed() {
     let sb = Sandbox::new("verbose");
     let file = sb.file("d/a.txt", "x");

@@ -149,7 +149,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T1.2 S-2 止血：限定回退条件 | 1 | P0 | T0.1 | `[x]` | 1h | 0.5h | | 2026-12-15 | fix(purge): 仅在相对删除走不通时回退全路径（S-2 止血） | 新增 may_fallback_to_path 单测 |
 | T1.3 卷根判断改用最终路径（S-3） | 1 | P0 | T0.1 | `[x]` | 1.5h | 1h | | 2026-12-15 | fix(guard): 卷根判断改用 GetFinalPathNameByHandleW（S-3） | GLOBALROOT 实测被拒 |
 | T1.4 Ctrl+C 全路径生效 + 退出码 130 + help（F-2） | 1 | P0 | T0.1 | `[x]` | 1.5h | 0.5h | | 2026-12-15 | fix(cli): Ctrl+C 取消覆盖操作数循环与回收站，退出码 130 优先（F-2） | 未做控制台信号集成测试 |
-| T1.5 `-d --recycle` 空目录检查（F-3） | 1 | P1 | T0.1 | `[ ]` | 0.5h | | | | | |
+| T1.5 `-d --recycle` 空目录检查（F-3） | 1 | P1 | T0.1 | `[x]` | 0.5h | 0.3h | | 2026-12-15 | fix(main): -d --recycle 先检查目录为空（F-3） | 不触碰真实回收站 |
 | T1.6 `-f` 映射失败静默 + 错误文案去重（F-5） | 1 | P1 | T0.1 | `[ ]` | 0.5h | | | | | |
 | T1.7 只读目录：顺序路径与 `-d` 用 `delete_dir`（F-1） | 1 | P0 | T0.1 | `[ ]` | 1h | | | | | 实测 bug |
 | T1.8 `-I` 计数用全部操作数（F-6） | 1 | P1 | T0.1 | `[ ]` | 0.5h | | | | | |
@@ -372,7 +372,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **新增测试**：`tests/rm_interactive.rs` 或新文件：用 `GenerateConsoleCtrlEvent`（或跳过，需控制台进程组）测大列表取消——若环境不稳定可改为单测 `run` 的退出码合成逻辑（把循环抽成可测函数）；`cli` 单测断言 HELP 含 `130`。
 - **进度记录**：2026-12-15 完成。`run()` 操作数循环检查 `cancel_flag()` 并在任一操作数返回 130 时停止，最后优先返回 130（不再 `|=` 混成 131）；`recycle_one` 在已取消时静默返回 130；`win::tree_size` 循环检查取消；`--help` 退出状态补 130（`rm_basic` 增加断言）。`cargo test` 104 passed，clippy 干净。真实控制台 Ctrl+C 集成测试因需要 `GenerateConsoleCtrlEvent` + 进程组控制，未纳入自动测试（已在看板备注）。
 
-### T1.5 `-d --recycle` 空目录检查（F-3） `[ ]`
+### T1.5 `-d --recycle` 空目录检查（F-3） `[x]`
 
 - **优先级/预计/依赖**：P1 / 0.5h / T0.1 ｜ **对应报告**：F-3
 - **涉及位置**：`src/main.rs:179-198`
@@ -397,7 +397,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **边界与坑**：`fs::read_dir` 对 `\\?\` 路径可用；该检查发生在 `Batch::recycle` 之前，不会触碰真实回收站（集成测试安全）。
 - **验收标准**：`rrm -d --recycle 非空目录` 退出 1、`Directory not empty`、目录保留；`-d --recycle 空目录` 仍走回收站。
 - **新增测试**：`tests/rm_basic.rs`（或新 `rm_recycle.rs`）：非空目录 + `-d --recycle` 断言失败且未移动（不污染回收站）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。新增 `dir_is_empty`（`fs::read_dir(&native)?.next().is_none()`），`-d` 分支在 `recycle_one` 前判空，非空报 `Directory not empty` 并返回 1；新增集成测试 `dir_flag_with_recycle_refuses_a_non_empty_directory`（检查发生在进回收站之前，不污染回收站）。`cargo test` 105 passed，clippy 干净。
 
 ### T1.6 `-f` 映射失败静默 + 错误文案去重（F-5） `[ ]`
 
