@@ -159,7 +159,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T1.12 MSRV 1.88 + 补 LICENSE（E-1/E-2） | 1 | P1 | T0.1 | `[x]` | 0.5h | 0.2h | | 2026-12-15 | chore: 修正 MSRV 为 1.88 并补 AGPL-3.0 LICENSE（E-1/E-2） | LICENSE 来自 SPDX 文本 |
 | T2.1 脚本 `-r` 走并行 + 顺序路径开销（P-3） | 2 | P0 | T0.2, T1.7 | `[x]` | 3h | 0.6h | | 2026-12-15 | perf(main): 脚本 -r 走并行引擎，缓存 base 并缓冲 -v 输出（P-3） | 2.29×（6455→2820 ms） |
 | T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） | 2 | P1 | T0.2 | `[x]` | 2h | 0.4h | | 2026-12-15 | perf(purge): 同一目录文件分片共用父目录句柄，分片自适应（P-4） | 基准噪声内 |
-| T2.3 锁热点与惊群（P-5） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
+| T2.3 锁热点与惊群（P-5） | 2 | P1 | T0.2 | `[x]` | 2h | 0.4h | | 2026-12-15 | perf(purge): 删除计数无锁快路径、进度批量提交、按需唤醒（P-5） | 噪声内（复核 2780 ms） |
 | T2.4 删除语义 Ex：POSIX + IGNORE_READONLY（P-2/F-10） | 2 | P0 | T0.2 | `[x]` | 3h | 0.5h | | 2026-12-15 | perf(win): 删除改用 FileDispositionInformationEx（POSIX + 忽略只读）（P-2/F-10） | 只读 4037→1386 ms（2.9×） |
 | T2.5 文件名 `Box<[u16]>`（P-6） | 2 | P1 | T0.2 | `[x]` | 3h | 0.4h | | 2026-12-15 | perf(win): 目录条目名改为 Box<[u16]>，删除不再二次转码（P-6） | 单目录基准噪声内 |
 | T2.6 监控线程 Condvar + 懒 spawn（P-8） | 2 | P1 | T0.2 | `[ ]` | 1.5h | | | | | |
@@ -613,7 +613,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 基准（`bench-results/20261215-123046.json`，quick 2 次中位，vs `122543`）：`flat -rf` 2748 vs 2801 ms（−1.9%）、`many -rf` +2.2%/-j 8 +7.5%（噪声）；同轮 `ro` −3.2~3.4%。
   - `cargo test` 115 passed，clippy 干净。
 
-### T2.3 锁热点与惊群（P-5） `[ ]`
+### T2.3 锁热点与惊群（P-5） `[x]`
 
 - **优先级/预计/依赖**：P1 / 2h / T0.2 ｜ **对应报告**：P-5
 - **涉及位置**：`src/purge.rs:132-148`（`Progress`）、`183-200`（`Pace/Timing`）、`315-322`（`work` 唤醒）、`406-423`（`empty` 入队与 `notify_all`）、`426-465`（`remove`）、`513-540`（`paced`）、`win.rs:583-595`（`is_solid`）
@@ -633,7 +633,8 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
      drop 后 `for _ in 0..wake_n { self.changed.notify_one(); }`（`added = folders.len() + shares.len()`）。
   4. `is_solid` 合并为一次加锁（查不到就 `seek_penalty` 后 push 再返回）。
 - **验收标准**：4,000 文件 `-rf` ≤ 3.08 s（同机 3 次中位）；现有测试全过。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`Pace { ops: AtomicU32, timing: Mutex<Timing> }` + `Pace::new()` 初始化 `window_start/cpu_last`，`paced()` 每 128 次 `fetch_add` 才进 `evaluate_window()`；`Progress::add(removed, bytes)` 取代逐条 `note_removal`，`remove()` 分片内累积一次提交；`empty()` 按 `min(added, allowed-active)` 逐个 `notify_one()`；`is_solid` 合并为一次加锁并在未命中时就地探测写缓存；`Timing.count` 删除，单测 `pace_of` 不动。
+  - 基准（`bench-results/20261215-130727.json`，quick 3 次中位，vs `125200`）：`many -rf` 2780 ms（−12.0%）、`-j 1` 5968 ms（−3.7%）、`-r` 2822 ms（+4.8%）、`flat` 2765 ms（+3.2%）、`ro` ±4%；本轮机器有波动（同配置首轮 -j1 +51.8% 为瞬时负载，复测恢复），均 ≤3.08 s 验收线。`cargo test` 120 passed，clippy 干净。
 
 ### T2.4 删除语义升级：`FileDispositionInformationEx`（P-2 / F-10） `[x]`
 

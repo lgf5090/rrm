@@ -884,16 +884,22 @@ static SOLID: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
 /// 路径所在卷是 SSD（读不到就当作机械盘，保守处理）。
 pub fn is_solid(path: &Path) -> bool {
-    let Some(root) = drive_root(path) else { return false };
+    let Some(root) = drive_root(path) else {
+        return false;
+    };
     if !fixed(&root) {
         return false;
     }
-    let Some(volume) = volume_name(&root) else { return false };
-    if let Some((_, solid)) = SOLID.lock().unwrap().iter().find(|(name, _)| name == &volume) {
+    let Some(volume) = volume_name(&root) else {
+        return false;
+    };
+    // 一次加锁查缓存；未命中时就地探测并写入（每卷只探一次）。
+    let mut cache = SOLID.lock().unwrap();
+    if let Some((_, solid)) = cache.iter().find(|(name, _)| name == &volume) {
         return *solid;
     }
     let solid = seek_penalty(&volume) == Some(false);
-    SOLID.lock().unwrap().push((volume, solid));
+    cache.push((volume, solid));
     solid
 }
 

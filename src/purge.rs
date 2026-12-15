@@ -13,7 +13,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -145,13 +145,12 @@ struct Progress {
 }
 
 impl Progress {
-    fn note_removal(&self, child: Option<&Child>) {
-        self.removed.fetch_add(1, Ordering::Relaxed);
-        if let Some(child) = child
-            && child.kind == Kind::File
-            && child.attrs & win::ATTR_REPARSE == 0
-        {
-            self.bytes.fetch_add(child.size, Ordering::Relaxed);
+    fn add(&self, removed: u64, bytes: u64) {
+        if removed != 0 {
+            self.removed.fetch_add(removed, Ordering::Relaxed);
+        }
+        if bytes != 0 {
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 }
@@ -202,8 +201,24 @@ struct Queue {
 }
 
 /// 一次操作里跨文件夹保留的并发结论。
-#[derive(Default)]
-struct Pace(Mutex<Timing>);
+struct Pace {
+    /// 已完成的删除计数（原子，无锁快路径）；每满一个窗口才碰互斥量。
+    ops: AtomicU32,
+    timing: Mutex<Timing>,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self {
+            ops: AtomicU32::new(0),
+            timing: Mutex::new(Timing {
+                window_start: Some(Instant::now()),
+                cpu_last: win::process_cpu_time(),
+                ..Timing::default()
+            }),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Timing {
@@ -214,7 +229,6 @@ struct Timing {
     best_allowed: usize,
     /// 连续没变快的窗口数。
     misses: u8,
-    count: u32,
     window_start: Option<Instant>,
     cpu_last: Duration,
     /// 已经出现过“加了线程也没用”：之后只加减 1，不再翻倍。
@@ -272,7 +286,7 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
         })
     });
 
-    let pace = Pace::default();
+    let pace = Pace::new();
     let across = win::is_solid(path);
     let walk = Walk {
         queue: Mutex::new(Queue {
@@ -436,7 +450,7 @@ impl Walk<'_> {
                             drop(dir);
                             let failed = match parent.remove_dir_link(&name) {
                                 Ok(()) => {
-                                    self.progress.note_removal(None);
+                                    self.progress.add(1, 0);
                                     self.paced();
                                     false
                                 }
@@ -506,7 +520,7 @@ impl Walk<'_> {
             }
             match dir.remove_dir_link(&child.name) {
                 Ok(()) => {
-                    self.progress.note_removal(None);
+                    self.progress.add(1, 0);
                     self.paced();
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -558,10 +572,20 @@ impl Walk<'_> {
             queue.folders.push(at);
         }
         queue.files.append(&mut shares);
+        // 按需唤醒：只叫醒最多“空闲槽位 / 新增任务数”个等待者，避免惊群。
+        let wake_n = if queue.allowed > queue.active
+            && (!queue.files.is_empty() || (self.across && !queue.folders.is_empty()))
+        {
+            added.min(queue.allowed - queue.active)
+        } else {
+            0
+        };
         drop(queue);
         // 本地这份句柄必须在 done() 之前放下；节点里的那份由 done 取走删目录。
         drop(dir);
-        self.changed.notify_all();
+        for _ in 0..wake_n {
+            self.changed.notify_one();
+        }
         self.done(node, failed);
         count
     }
@@ -569,6 +593,8 @@ impl Walk<'_> {
     /// 删掉 `files` 里的普通文件（都按“父句柄 + 名字”删，失败按规则回退完整路径）。
     fn remove(&self, dir: &win::Dir, dir_path: &Path, files: &[Child]) -> bool {
         let mut failed = false;
+        let mut removed = 0u64;
+        let mut bytes = 0u64;
         for child in files {
             if self.is_cancelled() {
                 break;
@@ -584,7 +610,10 @@ impl Walk<'_> {
             });
             match result {
                 Ok(()) => {
-                    self.progress.note_removal(Some(child));
+                    removed += 1;
+                    if child.kind == Kind::File && child.attrs & win::ATTR_REPARSE == 0 {
+                        bytes += child.size;
+                    }
                     self.paced();
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -594,6 +623,9 @@ impl Walk<'_> {
                     failed = true;
                 }
             }
+        }
+        if removed > 0 {
+            self.progress.add(removed, bytes);
         }
         failed
     }
@@ -625,7 +657,7 @@ impl Walk<'_> {
                 Some(dir) => match Arc::try_unwrap(dir) {
                     Ok(dir) => match dir.delete() {
                         Ok(()) => {
-                            self.progress.note_removal(None);
+                            self.progress.add(1, 0);
                             self.paced();
                         }
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -642,7 +674,7 @@ impl Walk<'_> {
                         drop(shared);
                         match delete_dir(&path) {
                             Ok(()) => {
-                                self.progress.note_removal(None);
+                                self.progress.add(1, 0);
                                 self.paced();
                             }
                             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -657,7 +689,7 @@ impl Walk<'_> {
                 },
                 None => match delete_dir(&path) {
                     Ok(()) => {
-                        self.progress.note_removal(None);
+                        self.progress.add(1, 0);
                         self.paced();
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -688,27 +720,27 @@ impl Walk<'_> {
         }
     }
 
-    /// 一次删除成功之后：到窗口了就重新定并发数。
+    /// 一次删除成功之后：每满一个窗口才拿互斥量重新定并发数。
     fn paced(&self) {
-        let mut timing = self.pace.0.lock().unwrap();
-        let now = Instant::now();
-        let start = *timing.window_start.get_or_insert(now);
-        if timing.cpu_last.is_zero() {
-            timing.cpu_last = win::process_cpu_time();
-        }
-        timing.count += 1;
-        if timing.count < WINDOW {
+        let n = self.pace.ops.fetch_add(1, Ordering::Relaxed) + 1;
+        if !n.is_multiple_of(WINDOW) {
             return;
         }
-        let window = now.saturating_duration_since(start);
+        self.evaluate_window();
+    }
+
+    fn evaluate_window(&self) {
+        let mut timing = self.pace.timing.lock().unwrap();
+        let now = Instant::now();
+        let start = timing.window_start.unwrap_or(now);
         let cpu = win::process_cpu_time();
         let cpu_delta = cpu.saturating_sub(timing.cpu_last);
-        let count = std::mem::take(&mut timing.count);
+        let window = now.saturating_duration_since(start);
         timing.window_start = Some(now);
         timing.cpu_last = cpu;
 
         let mut queue = self.queue.lock().unwrap();
-        let allowed = pace_of(&mut timing, queue.allowed, self.most, window, count, cpu_delta);
+        let allowed = pace_of(&mut timing, queue.allowed, self.most, window, WINDOW, cpu_delta);
         drop(timing);
         let more = allowed > queue.allowed;
         queue.allowed = allowed;
