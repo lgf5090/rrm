@@ -145,6 +145,34 @@ fn a_verbatim_triple_dot_name_is_a_real_name() {
 }
 
 #[test]
+fn a_forward_verbatim_triple_dot_name_is_also_a_real_name() {
+    // `//?/` 会被映射成 `\\?\`，护栏不能把它误当成普通 Win32 路径。
+    let sb = Sandbox::new("forward-verbatim-dots");
+    let made = format!(r"\\?\{}\...", sb.root.display());
+    std::fs::create_dir(&made).unwrap();
+    let forward = format!(
+        "//?/{}/...",
+        sb.root.display().to_string().replace('\\', "/")
+    );
+
+    let refused = run(&["-rf", &format!("{forward}/.")], None);
+    assert_eq!(refused.status, 1, "{}", refused.stderr);
+    assert!(
+        refused.stderr_has("refusing to remove '.' or '..'"),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        std::fs::symlink_metadata(&made).is_ok(),
+        "guard must not delete the directory"
+    );
+
+    let out = run(&["-rf", forward.as_str()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(std::fs::symlink_metadata(&made).is_err());
+}
+
+#[test]
 fn preserve_root_refuses_a_globalroot_device_volume() {
     // 用 `-ri` + 回答 "n"：即使护栏失效也只会拒绝进入，不会真的删除卷根。
     #[link(name = "kernel32")]

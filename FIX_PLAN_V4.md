@@ -21,9 +21,10 @@
   - `paths::map` 构造路径时不再经过 lossy `String`（Windows/UNC/相对/盘符/UNC 正斜杠用原始 OsString/宽字符变换；MSYS/WSL 前缀 ASCII 也保留尾部宽字符）。
   - 测试：`a\u{D800}b.txt` 用 `rrm -f` 与 `rrm` 均能删除（集成测试用 `OsStringExt`/`Command::arg`）。
   - 验证：`cargo test --test rm_paths`（14 passed，新增孤立代理用例覆盖 `-f` 与非 `-f`）；clippy 干净。
-- [ ] **T1.2 FN-6 `//?/` verbatim 护栏误拒**：
+- [x] **T1.2 FN-6 `//?/` verbatim 护栏误拒**：
   - `refuses_dot` 识别 `//?/`、`//?/UNC/` 与 `\\?\` 同样走 verbatim 分支（或基于映射后路径判断），同时保留 `.`/`..` 拒绝。
   - 测试：`//?/C:/.../...` 可删；`//?/C:/a/.`、`/..` 仍拒绝；现有 7 种归一化用例保持。
+  - 验证：`refuses_dot` 单测 4 项新断言 + 集成 `a_forward_verbatim_triple_dot_name_is_also_a_real_name`；`rm_guards` 13 passed，clippy 干净。
 - [ ] **T1.3 SEC-4 + SEC-5 输出转义补缺**：
   - `quote()` 覆盖 Unicode Cf/行分隔符（U+061C, U+200B–200F, U+202A–202E, U+2060–2069, U+FEFF, U+2028/2029 等），单测。
   - `recycle.rs` verbose 失败输出统一走 `prog()` + `quote()`（不再裸 `shown.display()`）。

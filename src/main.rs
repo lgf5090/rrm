@@ -624,11 +624,12 @@ fn dir_is_empty(native: &Path) -> io::Result<bool> {
 /// `GetFullPathNameW` 会剥掉每段末尾的 `.` 与空格：`...`、`. `、`.. ` 都会变成当前目录，
 /// 盘符相对写法 `C:` / `C:.` 是 C 盘当前目录、`C:..` 是它的父目录。这些都必须拒绝。
 fn refuses_dot(original: &str) -> bool {
-    if original.starts_with(r"\\?\") {
-        // verbatim 路径不归一化：只拒绝严格以 . / .. 结尾的路径段（`...` 是合法真实名字）。
+    // `\\?\` 与正斜杠写法 `//?/` 都会映射到 verbatim 路径（不归一化）：
+    // 只拒绝严格以 . / .. 结尾的路径段（`...` 是合法真实名字）。
+    if original.starts_with(r"\\?\") || original.starts_with("//?/") {
         let last = original
-            .trim_end_matches('\\')
-            .rsplit('\\')
+            .trim_end_matches(['\\', '/'])
+            .rsplit(['\\', '/'])
             .next()
             .unwrap_or("");
         return last == "." || last == "..";
@@ -739,6 +740,10 @@ mod tests {
         }
         assert!(refuses_dot(r"\\?\C:\a\."));
         assert!(refuses_dot(r"\\?\C:\a\.."));
+        // 正斜杠 verbatim 写法也被 paths::map 映射到 \\?\，护栏需同等对待。
+        assert!(!refuses_dot("//?/C:/a/..."));
+        assert!(refuses_dot("//?/C:/a/."));
+        assert!(refuses_dot("//?/C:/a/../"));
         assert!(!refuses_dot("/"));
         assert!(!refuses_dot("//"));
     }
