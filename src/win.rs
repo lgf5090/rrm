@@ -1160,27 +1160,44 @@ pub fn volume_name_of_root(path: &Path) -> Option<String> {
 }
 
 /// 目录挂载点 `link` 指向的卷名（`GetVolumeNameForVolumeMountPointW` 对链接路径 + `\`）。
+/// 先试保留的 `\\?\` 形式（长路径/行尾点空格），再退回普通路径。
 fn mount_target_volume(link: &Path) -> Option<String> {
+    let raw = link.to_string_lossy();
     let plain = plain(link);
-    let mut text = plain.to_string_lossy().into_owned();
-    if !text.ends_with('\\') {
-        text.push('\\');
+    let plain_text = plain.to_string_lossy();
+    let mut candidates: Vec<String> = Vec::new();
+    if raw.starts_with(r"\\?\") {
+        candidates.push(raw.into_owned());
     }
-    let name = wide_str(&text);
-    let mut volume = [0u16; 64];
-    // SAFETY: name 以 0 结尾；volume 是可写出参，长度一同传入。
-    let ok = unsafe {
-        GetVolumeNameForVolumeMountPointW(name.as_ptr(), volume.as_mut_ptr(), volume.len() as u32)
-    };
-    (ok != 0).then(|| {
-        String::from_utf16_lossy(&volume)
-            .trim_end_matches('\0')
-            .to_owned()
-    })
+    candidates.push(plain_text.into_owned());
+    for mut text in candidates {
+        if !text.ends_with('\\') {
+            text.push('\\');
+        }
+        let name = wide_str(&text);
+        let mut volume = [0u16; 64];
+        // SAFETY: name 以 0 结尾；volume 是可写出参，长度一同传入。
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                name.as_ptr(),
+                volume.as_mut_ptr(),
+                volume.len() as u32,
+            )
+        };
+        if ok != 0 {
+            return Some(
+                String::from_utf16_lossy(&volume)
+                    .trim_end_matches('\0')
+                    .to_owned(),
+            );
+        }
+    }
+    None
 }
 
 /// `link` 是 MOUNT_POINT 且指向与起始卷不同的卷时返回 true（`--one-file-system` 跳过它）。
-/// 目录 symlink 或取不到目标卷时一律按链接本身删除。
+/// 目录 symlink 不在此列；目标卷取不到时按链接本身删除（现有同卷目录 junction 的
+/// GetVolumeNameForVolumeMountPointW 通常返回失败，不能据此 fail-closed，否则会误保留）。
 pub fn is_other_volume_mount(link: &Path, tag: u32, root_volume: Option<&str>) -> bool {
     if tag != IO_REPARSE_TAG_MOUNT_POINT {
         return false;
@@ -1672,11 +1689,17 @@ mod tests {
             0xA000_000C,
             Some(r"\\?\Volume{00000000-0000-0000-0000-000000000000}")
         ));
-        // 目标卷取不到时按链接删除，不误跳过。
+        // 目标是 MOUNT_POINT 但取不到目标卷（同卷目录 junction 常见）：按链接删除，不误跳过。
         assert!(!is_other_volume_mount(
             Path::new(r"C://nonexistent-rrm-link"),
             IO_REPARSE_TAG_MOUNT_POINT,
             Some(r"\\?\Volume{00000000-0000-0000-0000-000000000000}")
+        ));
+        // 起始卷未知（如 UNC 根取不到卷名）：无法比较，同样不跳过。
+        assert!(!is_other_volume_mount(
+            Path::new(r"C://nonexistent-rrm-link"),
+            IO_REPARSE_TAG_MOUNT_POINT,
+            None
         ));
     }
 

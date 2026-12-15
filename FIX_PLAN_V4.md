@@ -103,6 +103,7 @@
 - [ ] **T4.2 SEC-2 顶层祖先 TOCTOU**：提权时最终路径比对或文档威胁模型。
 - [ ] **T4.3 PF-7 Node 懒路径/槽位复用、PF-8 调速对照、PF-9 流式枚举、SEC-8 备份语义**：实验/条件项，至少记录复现方法与不做理由。
 - [ ] **T4.4 FN-4 后半：`mount_target_volume` 长路径/verbatim 查询**：改用 `\\?\` 候选或句柄解析挂载目标，失败时 fail-closed（跳过并提示）；需跨卷 junction 门控测试验证。
+  - 进展：`mount_target_volume` 先试保留 `\\?\` 形式再退回普通路径；实测 `GetVolumeNameForVolumeMountPointW` 对普通同卷目录 junction 在两种写法下都返回 ERROR_INVALID_PARAMETER（87），不能简单 fail-closed（会误跳过同卷链接）。最终方案需用 `FSCTL_GET_REPARSE_POINT` 解析 substitute name 再判断卷；本轮未完成，保留 `None => false` 并记录风险。
 - [ ] **T4.5 ENG-5 完整 `Target` 单入口重构**：合并 `fast`/`Plan` 条件与重复 `fast_dir_root` 调用（消除目录批次后文件操作数剩余的第 3 次 CREATE），作为后续改动前置；纯重构，需 152+ 测试全绿。
 - [ ] **T4.6 FN-9 其余文案**：路径映射/回收站中文错误统一英文 rm 风格（可选 `RRM_LANG=zh`）；多根批次错误按 `(root_index, path)` 排序。
 - [ ] **T4.7 PF-6 进阶**：`tree_size` 并行只读扫描（复用 Walk 或独立工作池）与 size-only 迭代器（不物化文件名）；ACL 只读子目录门控测试。
