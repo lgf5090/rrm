@@ -459,6 +459,14 @@ fn is_dot(units: &[u16]) -> bool {
     }
 }
 
+/// `UNICODE_STRING.Length` 是字节数且为 `u16`；超长名字必须报错，不能截断后去开另一个前缀。
+fn relative_name_len(name: &[u16]) -> io::Result<u16> {
+    name.len()
+        .checked_mul(2)
+        .and_then(|bytes| u16::try_from(bytes).ok())
+        .ok_or_else(|| io::Error::from_raw_os_error(206)) // ERROR_FILENAME_EXCED_RANGE
+}
+
 /// `FILE_FULL_DIRECTORY_INFORMATION`（class 2）：名字紧跟结构之后（偏移 68）。
 /// Windows 的定义按 4 字节对齐打包（文件名字段就在 68，而不是 8 字节对齐后的 72）。
 #[repr(C, packed(4))]
@@ -554,8 +562,7 @@ impl Dir {
 
     /// 从 `root` 目录句柄下按“最后一段名字”开一个对象。
     fn nt_open_relative(root: isize, name: &[u16], access: u32, options: u32) -> io::Result<isize> {
-        debug_assert!(name.len() * 2 <= u16::MAX as usize);
-        let bytes = (name.len() * 2) as u16;
+        let bytes = relative_name_len(name)?;
         let mut text = UnicodeString {
             length: bytes,
             maximum_length: bytes,
@@ -1085,22 +1092,54 @@ pub fn user_sid() -> Option<String> {
     if unsafe { open_process_token(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return None;
     }
+    struct TokenHandle(isize);
+    impl Drop for TokenHandle {
+        fn drop(&mut self) {
+            // SAFETY: token 由 OpenProcessToken 打开，只关闭一次。
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    let _token = TokenHandle(token);
+
     let mut len = 0u32;
     // 第一次只问长度，必定失败，忽略。
     // SAFETY: 空缓冲 + 0 长度只请求所需大小。
     unsafe { get_token_information(token, TOKEN_USER, ptr::null_mut(), 0, &mut len) };
-    let mut buffer = vec![0u8; len as usize];
-    // SAFETY: buffer 至少 len 字节，按 TOKEN_USER 对齐（8 字节的缓冲由 u8 向量承载，下面按指针读）。
-    let ok = unsafe {
-        get_token_information(token, TOKEN_USER, buffer.as_mut_ptr().cast(), len, &mut len)
-    };
-    // SAFETY: token 由本函数打开，只关闭一次。
-    unsafe { CloseHandle(token) };
-    if ok == 0 {
+    if len == 0 {
         return None;
     }
-    // TOKEN_USER 的第一个字段是 SID_AND_ATTRIBUTES.User.Sid。
-    // SAFETY: 成功后 buffer 以 TOKEN_USER 开头，其指针指向 buffer 内部。
+    // TOKEN_USER 首字段是 SID_AND_ATTRIBUTES 的指针：缓冲按 8 字节对齐，不能用 Vec<u8>。
+    let mut buffer: Vec<u64> = vec![0; (len as usize).div_ceil(8).max(1)];
+    let ok = loop {
+        let mut needed = 0u32;
+        let capacity = (buffer.len() * std::mem::size_of::<u64>()) as u32;
+        // SAFETY: buffer 至少 needed_prev 字节且对齐，容量按字节传入。
+        let ok = unsafe {
+            get_token_information(
+                token,
+                TOKEN_USER,
+                buffer.as_mut_ptr().cast(),
+                capacity,
+                &mut needed,
+            )
+        };
+        if ok != 0 {
+            break true;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(122) {
+            break false;
+        }
+        // ERROR_INSUFFICIENT_BUFFER：token 在两次调用之间变大，按新长度重试（防不前进）。
+        let units = (needed as usize).div_ceil(8).max(1);
+        if units <= buffer.len() {
+            break false;
+        }
+        buffer.resize(units, 0);
+    };
+    if !ok {
+        return None;
+    }
+    // SAFETY: 成功后 buffer 以对齐的 TOKEN_USER 开头，其指针指向 buffer 内部。
     let sid = unsafe { *buffer.as_ptr().cast::<*mut core::ffi::c_void>() };
     // SAFETY: sid 是 token 里的有效 SID，且 buffer 在调用期间存活。
     unsafe { sid_text(sid) }
@@ -1519,5 +1558,12 @@ mod tests {
         let _ = fs::remove_dir(&dir);
         let handle = handle.expect("open temp dir");
         assert!(!handle.is_name_surrogate().expect("query tag"));
+    }
+
+    #[test]
+    fn relative_name_length_never_truncates_in_release() {
+        assert_eq!(relative_name_len(&[0u16; 255]).unwrap(), 510);
+        let err = relative_name_len(&vec![b'a' as u16; 32768]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(206));
     }
 }

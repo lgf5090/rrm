@@ -29,9 +29,10 @@
   - `quote()` 覆盖 Unicode Cf/行分隔符（U+061C, U+200B–200F, U+202A–202E, U+2060–2069, U+FEFF, U+2028/2029 等），单测。
   - `recycle.rs` verbose 失败输出统一走 `prog()` + `quote()`（不再裸 `shown.display()`）。
   - 验证：`cargo test --bin rrm` 52 passed（新增 Unicode 格式字符单测）；clippy 干净。
-- [ ] **T1.4 SEC-3 + SEC-7 win.rs 加固**：
+- [x] **T1.4 SEC-3 + SEC-7 win.rs 加固**：
   - `user_sid` 改用对齐 `Vec<u64>` 缓冲，循环处理 `ERROR_INSUFFICIENT_BUFFER`；确保 token 全路径关闭。
   - `nt_open_relative` 长度改 `u16::try_from`，超长返回错误而非 release 截断。
+  - 验证：`cargo test --bin rrm` 53 passed（新增长度边界单测）；clippy 干净。
 - [ ] **T1.5 FN-11 + FN-12 交互/选项对齐**：
   - `ask()` 按 GNU `rpmatch` 口径接受 `y`/`Y` 前缀（`yeah` 也算肯定）。
   - `--interactive` 增加 `yes/no/none`（可含无歧义前缀），`--preserve-root` 非法值文案 GNU 风格并列出合法值；单测/集成测试。
