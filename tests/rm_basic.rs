@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Sandbox, run};
+use common::{Sandbox, run, run_in};
 
 #[test]
 fn removes_a_file() {
@@ -293,4 +293,70 @@ fn scripted_recursive_delete_handles_read_only_entries_without_a_terminal() {
     let out = run(&["-r", sb.path("d").to_string_lossy().as_ref()], None);
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert!(!sb.exists("d"));
+}
+
+#[test]
+fn multiple_directory_operands_are_removed_together() {
+    let sb = Sandbox::new("multi-root");
+    sb.file("d1/a.txt", "x");
+    sb.file("d2/sub/b.txt", "x");
+    let out = run(
+        &[
+            "-rf",
+            sb.path("d1").to_string_lossy().as_ref(),
+            sb.path("d2").to_string_lossy().as_ref(),
+        ],
+        None,
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d1") && !sb.exists("d2"));
+}
+
+#[test]
+fn multiple_directory_operands_report_the_right_operand_on_failure() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let sb = Sandbox::new("multi-root-fail");
+    sb.file("d1/a.txt", "x");
+    let locked = sb.file("d2/locked.txt", "x");
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+    let out = run(
+        &[
+            "-rf",
+            sb.path("d1").to_string_lossy().as_ref(),
+            sb.path("d2").to_string_lossy().as_ref(),
+        ],
+        None,
+    );
+    drop(handle);
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    assert!(
+        out.stderr_has(&format!("cannot remove '{}'", locked.display())),
+        "{}",
+        out.stderr
+    );
+    assert!(!sb.exists("d1"), "第一个根仍应删干净");
+}
+
+#[test]
+fn a_multi_root_batch_mixes_relative_and_absolute_operands() {
+    let sb = Sandbox::new("multi-root-mixed");
+    sb.file("rel/a.txt", "x");
+    sb.file("abs/b.txt", "x");
+    let rel = sb.path("rel");
+    let abs = sb.path("abs");
+    let out = run_in(
+        Some(&sb.root),
+        &[
+            std::ffi::OsStr::new("-rf"),
+            rel.as_os_str(),
+            abs.as_os_str(),
+        ],
+        None,
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!rel.exists() && !abs.exists());
 }

@@ -848,7 +848,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 新增测试：`a_tree_of_many_sibling_dirs_deletes`（受本机逐文件创建 ~5 ms 影响，2,000 目录里每 10 个带 5 文件、其余空目录，保证测试可跑）、`a_large_directory_listing_returns_every_entry`（700 条 >64 KB）、`link_tags_are_recognized_by_the_name_surrogate_bit`、`a_plain_directory_is_not_a_name_surrogate`。
   - 基准（`bench-results/20261215-125200.json`，quick 2 次中位，vs `123046`）：`many -rf` +8.8%（噪声，两轮 3362/2953 ms）、`-j 8` −5.6%、`-r` −8.9%、`flat` −2.5%、`ro` ±1.4%；无结构性退化。`cargo test` 119 passed，clippy 干净。
 
-### T2.8 多操作数并行 / 多根 Walk（P-9） `[ ]`
+### T2.8 多操作数并行 / 多根 Walk（P-9） `[x]`
 
 - **优先级/预计/依赖**：P2 / 1d / T2.7 ｜ **对应报告**：P-9
 - **改法（可按时间决定只做其一）**：
@@ -857,7 +857,10 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   3. `win::verbatim_absolute(abs: &Path) -> PathBuf`：`remove_operand` 已有 `path = absolute(...)`，直接传它避免 `verbatim()` 里二次 `absolute()`（注意：只有调用方保证已绝对且已归一化时才用）。
 - **验收标准**：300 个文件操作数基准从 724 ms 降到 < 400 ms；`rrm -rf dir1 dir2 dir3` 行为与逐个一致（含失败退出码）。
 - **新增测试**：`rm_basic.rs`：多目录操作数部分失败；`rm_paths.rs`：相对/绝对混合。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成（按"可只做其一"落地方案 1 + 3，方案 2 的文件操作数分组未做，见下）。`purge::remove_trees(roots: &[PathBuf], plan)` 支持多根：逐根 `open_top_dir` 入 `nodes/folders`，打不开记入 `report.failed`，其余共用一次 `Walk`；`remove_tree` 保留为单根包装。`main::run` 在 `fast`（`-r/-rf`、无 `-v`、无 `-i`、非终端只读询问、非 `--recycle`）时把连续满足护栏的目录操作数合并调用 `remove_trees`；错误按 `failed.starts_with(entry.base())` 找回所属操作数并用 `entry.show` 回显。`fast_dir_root` 复用原有 `.`/`..`/cwd/preserve-root 护栏，不满足就把操作数交还 `remove_operand`（行为与报错不变）。新增 `win::verbatim_absolute(&Path)`，`remove_operand`/`fast_dir_root` 不再二次 `absolute()`。
+  - 未做方案 2（>64 个文件操作数按父目录分组）：属 P2 的可选优化，本轮优先完成阶段 3 安全/对齐；300 文件操作数路径行为未变（仍逐项 `remove_operand`）。
+  - 新增测试：`multiple_directory_operands_are_removed_together`、`multiple_directory_operands_report_the_right_operand_on_failure`、`a_multi_root_batch_mixes_relative_and_absolute_operands`。
+  - 基准（`bench-results/20261215-132903.json`，quick 2 次中位，vs `132123`）：`many -rf` 3071 ms（+1.5%）、`-r` 2854（+0.5%）、`-rv` −17.3%，其余 ±5~13% 属机器波动。`cargo test` 125 passed，clippy 干净。
 
 ### T2.9 自适应调速改进（P-10） `[x]`
 

@@ -262,18 +262,37 @@ enum Who {
 
 /// 并行删除一棵树。`path` 必须是真实目录（调用方已确认）。
 pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
-    // 整棵树都用 `\\?\` 路径：长路径、行尾点/空格这类名字才删得掉。
-    let top = win::verbatim(path).unwrap_or_else(|_| path.to_path_buf());
-    let path = top.as_path();
+    remove_trees(std::slice::from_ref(&path.to_path_buf()), plan)
+}
+
+/// 并行删除多棵树（多个递归目录操作数合并成一次遍历，共用线程池）。
+pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
     let mut report = Report::default();
-    // 顶层目录先打开：整棵树都按“父句柄 + 名字”操作，S-2 不再依赖全路径回退。
-    let top_dir = match win::open_top_dir(path) {
-        Ok(dir) => dir,
-        Err(e) => {
-            report.failed.push((win::plain(path), e));
-            return report;
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut folders: Vec<usize> = Vec::new();
+    for path in roots {
+        // 整棵树都用 `\\?\` 路径：长路径、行尾点/空格这类名字才删得掉。
+        let top = win::verbatim(path).unwrap_or_else(|_| path.clone());
+        // 顶层目录先打开：整棵树都按“父句柄 + 名字”操作，S-2 不再依赖全路径回退。
+        match win::open_top_dir(&top) {
+            Ok(dir) => {
+                folders.push(nodes.len());
+                nodes.push(Node {
+                    path: top,
+                    name: None,
+                    parent_dir: None,
+                    dir: Some(Arc::new(dir)),
+                    parent: None,
+                    left: 0,
+                    failed: false,
+                });
+            }
+            Err(e) => report.failed.push((win::plain(&top), e)),
         }
-    };
+    }
+    if nodes.is_empty() {
+        return report;
+    }
     let progress = Arc::new(Progress::default());
     // 监控线程用 Condvar 等待：收尾时立即唤醒，不会为了一下短删除白等 200 ms。
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
@@ -301,19 +320,11 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
     });
 
     let pace = Pace::new();
-    let across = win::is_solid(path);
+    let across = nodes.first().is_some_and(|node| win::is_solid(&node.path));
     let walk = Walk {
         queue: Mutex::new(Queue {
-            nodes: vec![Node {
-                path: path.to_path_buf(),
-                name: None,
-                parent_dir: None,
-                dir: Some(Arc::new(top_dir)),
-                parent: None,
-                left: 0,
-                failed: false,
-            }],
-            folders: vec![0],
+            nodes,
+            folders,
             allowed: 1,
             ..Queue::default()
         }),
@@ -352,9 +363,9 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
         let _ = std::io::stderr().flush();
     }
 
-    let mut queue = walk.queue.into_inner().unwrap();
-    queue.failed.sort_by(|a, b| a.0.cmp(&b.0));
-    report.failed = queue.failed;
+    let queue = walk.queue.into_inner().unwrap();
+    report.failed.extend(queue.failed);
+    report.failed.sort_by(|a, b| a.0.cmp(&b.0));
     report.cancelled = queue.cancelled;
     report.removed = progress.removed.load(Ordering::Relaxed);
     report.bytes = progress.bytes.load(Ordering::Relaxed);

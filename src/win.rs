@@ -330,9 +330,14 @@ fn wide_str_os(text: &std::ffi::OsStr) -> Vec<u16> {
 /// 绝对化并加上 `\\?\` 前缀（长路径、行尾点空格、con/nul 这类名字才能操作）。
 pub fn verbatim(path: &Path) -> io::Result<PathBuf> {
     let abs = std::path::absolute(path)?;
+    Ok(verbatim_absolute(&abs))
+}
+
+/// 同 [`verbatim`]，但调用方保证 `abs` 已是绝对路径（省一次 `absolute()`）。
+pub fn verbatim_absolute(abs: &Path) -> PathBuf {
     let units: Vec<u16> = abs.as_os_str().encode_wide().collect();
     if units.len() >= 4 && units[..3] == [b'\\' as u16, b'\\' as u16, b'?' as u16] {
-        return Ok(abs);
+        return abs.to_path_buf();
     }
     let mut out: Vec<u16> = Vec::with_capacity(units.len() + 8);
     if units.len() >= 2 && units[..2] == [b'\\' as u16, b'\\' as u16] {
@@ -342,7 +347,7 @@ pub fn verbatim(path: &Path) -> io::Result<PathBuf> {
         out.extend(r"\\?\".encode_utf16());
         out.extend_from_slice(&units);
     }
-    Ok(PathBuf::from(OsString::from_wide(&out)))
+    PathBuf::from(OsString::from_wide(&out))
 }
 
 /// 去掉 `\\?\` / `\\?\UNC\` 前缀：给用户看、写进 `$I` 记录、告诉外壳程序。

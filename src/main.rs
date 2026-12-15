@@ -98,12 +98,74 @@ fn run(options: &Options, operands: &[String]) -> u8 {
 
     let mut batch = options.recycle.then(|| recycle::Batch::new(options.verbose));
     let mut cancelled = false;
-    for entry in &mapped {
+    // 脚本里的 `-r/-rf` 且无 `-v`：连续的递归目录操作数合并成一次多根遍历，共用线程池。
+    let fast = options.recursive
+        && !options.verbose
+        && options.interactive != Interactive::Always
+        && (options.force || !stdin_is_terminal())
+        && batch.is_none();
+    let mut index = 0;
+    while index < mapped.len() {
         if win::cancel_flag().load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
-        let code = remove_operand(entry, options, batch.as_mut());
+        if fast && let Some(root) = fast_dir_root(&mapped[index], options) {
+            let mut roots = vec![root];
+            index += 1;
+            while index < mapped.len() {
+                if win::cancel_flag().load(Ordering::Relaxed) {
+                    break;
+                }
+                match fast_dir_root(&mapped[index], options) {
+                    Some(next) => {
+                        roots.push(next);
+                        index += 1;
+                    }
+                    None => break,
+                }
+            }
+            if win::cancel_flag().load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let plan = purge::Plan {
+                threads: options.threads,
+                one_file_system: options.one_file_system,
+                quiet: options.quiet,
+                nice: options.nice,
+            };
+            let report = purge::remove_trees(&roots, &plan);
+            for (failed, error) in &report.failed {
+                // 归属于哪个根操作数，就按那个操作数的写法回显。
+                let shown = mapped
+                    .iter()
+                    .find(|entry| failed.starts_with(entry.base()))
+                    .map(|entry| entry.show(failed));
+                match shown {
+                    Some(path) => {
+                        eprintln!("rrm: cannot remove '{path}': {}", reason(error));
+                    }
+                    None => {
+                        eprintln!(
+                            "rrm: cannot remove '{}': {}",
+                            failed.display(),
+                            reason(error)
+                        );
+                    }
+                }
+            }
+            if report.cancelled {
+                cancelled = true;
+                break;
+            }
+            if !report.failed.is_empty() {
+                status = 1;
+            }
+            continue;
+        }
+        let code = remove_operand(&mapped[index], options, batch.as_mut());
+        index += 1;
         if code == 130 {
             cancelled = true;
             break;
@@ -117,6 +179,26 @@ fn run(options: &Options, operands: &[String]) -> u8 {
         return 130;
     }
     status
+}
+
+/// 这个操作数能否走多根并行引擎：真实目录、且入口护栏不会拒绝（拒绝/报错交给逐项路径）。
+fn fast_dir_root(map: &Mapped, options: &Options) -> Option<PathBuf> {
+    if refuses_dot(&map.original) {
+        return None;
+    }
+    let path = absolute(&map.path);
+    if is_relative_operand(&map.original) && is_cwd_or_ancestor(&path) {
+        return None;
+    }
+    if options.preserve_root && is_volume_root(&path) {
+        return None;
+    }
+    let native = win::verbatim_absolute(&path);
+    let attrs = win::attributes(&native).ok()?;
+    if ItemKind::of(attrs) != ItemKind::Dir {
+        return None;
+    }
+    Some(path)
 }
 
 fn remove_operand(
@@ -144,7 +226,7 @@ fn remove_operand(
     }
     // 所有文件系统操作都走 `\\?\`：超过 MAX_PATH、行尾点/空格这类名字才操作得了；
     // 显示与写进 `$I` 的仍然是普通路径。
-    let native = win::verbatim(&path).unwrap_or_else(|_| path.clone());
+    let native = win::verbatim_absolute(&path);
     let attrs = match win::attributes(&native) {
         Ok(attrs) => attrs,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
