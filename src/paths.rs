@@ -101,7 +101,8 @@ fn to_msys(text: &str) -> String {
 /// 把命令行上的一个操作数映射成 Win32 路径。
 pub fn map(operand: &str) -> Result<Mapped, String> {
     let text = operand;
-    let fail = |why: &str| Err(format!("{text}: {why}"));
+    // 只返回原因；操作数原文由调用方（main）统一包进 "cannot remove '{text}': {why}"。
+    let fail = |why: &str| Err(why.to_owned());
     if text.is_empty() {
         return fail("空路径");
     }

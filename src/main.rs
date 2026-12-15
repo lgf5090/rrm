@@ -53,6 +53,10 @@ fn run(options: &Options, operands: &[String]) -> u8 {
         match paths::map(text) {
             Ok(entry) => mapped.push(entry),
             Err(why) => {
+                // GNU rm -f 忽略不存在/无法解析的目标；脚本里 `rm -f /tmp/x.lock` 依赖这一点。
+                if options.force {
+                    continue;
+                }
                 eprintln!("rrm: cannot remove '{text}': {why}");
                 status = 1;
             }

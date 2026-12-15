@@ -24,6 +24,36 @@ fn force_ignores_missing_files() {
 }
 
 #[test]
+fn force_ignores_empty_and_unmappable_operands() {
+    for operand in ["", "/definitely/not/here"] {
+        let out = run(&["-f", operand], None);
+        assert_eq!(out.status, 0, "{operand:?}: {}", out.stderr);
+        assert!(out.stderr.is_empty(), "{operand:?}: {}", out.stderr);
+    }
+}
+
+#[test]
+fn mapping_errors_mention_the_operand_once() {
+    let out = run(&[""], None);
+    assert_eq!(out.status, 1);
+    assert!(out.stderr_has("cannot remove '': 空路径"), "{}", out.stderr);
+
+    let out = run(&["/definitely/not/here"], None);
+    assert_eq!(out.status, 1);
+    assert!(
+        out.stderr_has("cannot remove '/definitely/not/here': 无法映射到 Windows 路径"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(
+        out.stderr.matches("/definitely/not/here").count(),
+        1,
+        "操作数不该重复出现: {}",
+        out.stderr
+    );
+}
+
+#[test]
 fn a_missing_file_is_an_error_without_force() {
     let sb = Sandbox::new("missing-error");
     let missing = sb.path("nope.txt");
