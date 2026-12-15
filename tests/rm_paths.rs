@@ -3,6 +3,9 @@
 mod common;
 
 use common::{Sandbox, run, run_in};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt as _;
+use std::path::{Path, PathBuf};
 
 #[test]
 fn windows_paths_accept_both_separators() {
@@ -172,4 +175,33 @@ fn a_single_quote_in_a_name_uses_dollar_quoted_output() {
     assert!(out.stdout.contains("$'"), "{}", out.stdout);
     assert!(out.stdout.contains("\\'"), "{}", out.stdout);
     assert!(!file.exists());
+}
+
+#[test]
+fn operands_with_unpaired_surrogates_are_deleted_not_lossily_renamed() {
+    // NTFS 允许孤立代理；把它们转成 U+FFFD 会指向另一个（不存在的）名字，
+    // 带 -f 时甚至静默返回成功而文件还在。
+    let sb = Sandbox::new("lone-surrogate");
+    let name = |prefix: &str| {
+        let mut units: Vec<u16> = prefix.encode_utf16().collect();
+        units.push(0xD800);
+        units.extend("b.txt".encode_utf16());
+        OsString::from_wide(&units)
+    };
+
+    for (tag, force) in [("force", true), ("plain", false)] {
+        let file = sb.root.join(Path::new(&name(tag)));
+        std::fs::write(&file, b"x").unwrap();
+        let mut args: Vec<PathBuf> = Vec::new();
+        if force {
+            args.push(PathBuf::from("-f"));
+        }
+        args.push(file.clone());
+        let out = run(&args, None);
+        assert_eq!(out.status, 0, "{tag}: {}", out.stderr);
+        assert!(
+            std::fs::symlink_metadata(&file).is_err(),
+            "{tag}: lone-surrogate file was not removed"
+        );
+    }
 }

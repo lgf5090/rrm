@@ -14,6 +14,7 @@
 //! 不做“猜一个盘符”的危险推断。
 
 use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -122,10 +123,15 @@ fn mapped_from(path: PathBuf, flavor: Flavor, original: &OsStr, display: &str) -
 }
 
 /// 把命令行上的一个操作数映射成 Win32 路径。
+///
+/// 识别路径风格用 lossy 字符串即可（前缀都是 ASCII），但构造 `PathBuf` 必须保留
+/// 原始 UTF-16 单元：NTFS 允许孤立代理，`to_string_lossy()` 会把它变成 U+FFFD，
+/// 导致操作数指向另一个（或不存在）的名字。
 pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
     let original = operand.as_ref();
     let text_cow = original.to_string_lossy();
     let text: &str = &text_cow;
+    let wide: Vec<u16> = original.encode_wide().collect();
     // 只返回原因；操作数原文由调用方（main）统一包进 "cannot remove '{text}': {why}"。
     let fail = |why: &str| Err(why.to_owned());
     if text.is_empty() {
@@ -133,14 +139,15 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
     }
     // 正斜杠 UNC 写法 `//server/share/x`，以及 `//?/C:/x` 归一化成 `\\?\C:\x`。
     if text.starts_with("//") && text[2..].chars().any(|c| c != '/') {
-        if let Some(rest) = text.strip_prefix("//?/") {
-            let path = PathBuf::from(format!(r"\\?\{}", rest.replace('/', "\\")));
+        if text.starts_with("//?/") {
+            debug_assert!(wide.len() >= 4);
+            let path = path_from_prefix(r"\\?\", &wide[4..]);
             return Ok(mapped_from(path, Flavor::Unc, original, text));
         } else if text.starts_with("//./") {
             return fail("不支持设备路径；请使用普通盘符路径或 \\\\?\\ 前缀");
         } else {
-            let unc = format!(r"\\{}", text[2..].replace('/', "\\"));
-            return Ok(mapped_from(PathBuf::from(unc), Flavor::Unc, original, text));
+            let path = path_from_prefix(r"\\", &wide[2..]);
+            return Ok(mapped_from(path, Flavor::Unc, original, text));
         }
     }
     // UNC、长路径：原样交给 Win32；`\\.\` 设备命名空间明确拒绝。
@@ -154,32 +161,32 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
         } else {
             Flavor::Unc
         };
-        return Ok(mapped_from(PathBuf::from(text), flavor, original, text));
+        return Ok(mapped_from(PathBuf::from(original), flavor, original, text));
     }
     // 盘符绝对路径：C:\ 或 C:/
     if is_drive(text) {
         return Ok(mapped_from(
-            PathBuf::from(text.replace('/', "\\")),
+            path_from_prefix("", &wide),
             Flavor::Windows,
             original,
             text,
         ));
     }
     // Cygwin 的 /cygdrive/c/...
-    if let Some(rest) = strip_prefix_ignore_case(text, "/cygdrive/")
-        && let Some(mapped) = from_slash_drive(rest)
+    if strip_prefix_ignore_case(text, "/cygdrive/").is_some()
+        && let Some(mapped) = from_slash_drive_wide(&wide[10..])
     {
         return Ok(mapped_from(mapped, Flavor::Msys, original, text));
     }
     // WSL 挂载点 /mnt/c/...
-    if let Some(rest) = text.strip_prefix("/mnt/")
-        && let Some(mapped) = from_slash_drive(rest)
+    if text.strip_prefix("/mnt/").is_some()
+        && let Some(mapped) = from_slash_drive_wide(&wide[5..])
     {
         return Ok(mapped_from(mapped, Flavor::WslMount, original, text));
     }
     // Git Bash 盘符 /c/...
-    if let Some(rest) = text.strip_prefix('/')
-        && let Some(mapped) = from_slash_drive(rest)
+    if text.strip_prefix('/').is_some()
+        && let Some(mapped) = from_slash_drive_wide(&wide[1..])
     {
         return Ok(mapped_from(mapped, Flavor::Msys, original, text));
     }
@@ -187,8 +194,7 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
     if text.starts_with('/') {
         // 光一个 `/`（或 `//`）不对应任何 Windows 路径：Git Bash 的根是 `/c/..`，
         // WSL 得写成 `/mnt/c/..` 或 `\\wsl.localhost\..`。不能把它当成 WSL 的根目录。
-        let relative = text.trim_start_matches('/');
-        if relative.is_empty() {
+        if wide.iter().all(|&unit| unit == b'/' as u16) {
             return fail(
                 "无法映射到 Windows 路径（'/' 不是 Windows 路径；Git Bash 请写成 /c/...，WSL 请写成 /mnt/c/...）",
             );
@@ -205,8 +211,21 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
                 "无法映射到 Windows 路径（Git Bash 下请写成 /c/... 或用 cygpath -w 转换；WSL 路径请写成 /mnt/c/...）",
             );
         }
+        let first = wide
+            .iter()
+            .position(|&unit| unit != b'/' as u16)
+            .unwrap_or(wide.len());
+        let relative = &wide[first..];
         for base in wsl_bases() {
-            let candidate = PathBuf::from(format!("{base}{}", relative.replace('/', "\\")));
+            let mut units: Vec<u16> = base.encode_utf16().collect();
+            for &unit in relative {
+                units.push(if unit == b'/' as u16 {
+                    b'\\' as u16
+                } else {
+                    unit
+                });
+            }
+            let candidate = PathBuf::from(OsString::from_wide(&units));
             if candidate.exists() {
                 return Ok(mapped_from(candidate, Flavor::WslDistro, original, text));
             }
@@ -216,11 +235,51 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
         );
     }
     Ok(mapped_from(
-        PathBuf::from(text),
+        PathBuf::from(original),
         Flavor::Windows,
         original,
         text,
     ))
+}
+
+/// ASCII 前缀 + 宽字符尾部拼成 `PathBuf`，只把尾部里的 `/` 换成 `\`。
+fn path_from_prefix(prefix: &str, tail: &[u16]) -> PathBuf {
+    let mut units: Vec<u16> = prefix.encode_utf16().collect();
+    units.extend(tail.iter().map(|&unit| {
+        if unit == b'/' as u16 {
+            b'\\' as u16
+        } else {
+            unit
+        }
+    }));
+    PathBuf::from(OsString::from_wide(&units))
+}
+
+/// `/c/foo` 或 `c/foo` 的宽字符版本（`rest` 已去掉前导斜杠）→ `C:\foo`。
+fn from_slash_drive_wide(rest: &[u16]) -> Option<PathBuf> {
+    let first = *rest.first()?;
+    if !(first <= 0x7f && (first as u8).is_ascii_alphabetic()) {
+        return None;
+    }
+    if rest.len() > 1 && rest[1] != b'/' as u16 {
+        return None;
+    }
+    let drive = (first as u8).to_ascii_uppercase() as u16;
+    let mut units = Vec::with_capacity(rest.len() + 2);
+    units.push(drive);
+    units.push(b':' as u16);
+    if rest.len() <= 1 {
+        units.push(b'\\' as u16);
+    } else {
+        units.extend(rest[1..].iter().map(|&unit| {
+            if unit == b'/' as u16 {
+                b'\\' as u16
+            } else {
+                unit
+            }
+        }));
+    }
+    Some(PathBuf::from(OsString::from_wide(&units)))
 }
 
 fn is_drive(text: &str) -> bool {
@@ -229,23 +288,6 @@ fn is_drive(text: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
-}
-
-/// `/c/foo` 或 `c/foo` 这样的“斜杠盘符”段 → `C:\foo`。
-fn from_slash_drive(rest: &str) -> Option<PathBuf> {
-    let bytes = rest.as_bytes();
-    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
-        return None;
-    }
-    if bytes.len() > 1 && bytes[1] != b'/' {
-        return None;
-    }
-    let drive = (bytes[0] as char).to_ascii_uppercase();
-    let tail = rest.get(1..).unwrap_or("").replace('/', "\\");
-    if tail.is_empty() {
-        return Some(PathBuf::from(format!("{drive}:\\")));
-    }
-    Some(PathBuf::from(format!("{drive}:{tail}")))
 }
 
 fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
