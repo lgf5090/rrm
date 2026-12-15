@@ -13,8 +13,8 @@ use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::AsRawHandle as _;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub const ATTR_READONLY: u32 = 0x1;
 pub const ATTR_DIRECTORY: u32 = 0x10;
@@ -683,6 +683,18 @@ impl Dir {
         Ok(Dir(handle))
     }
 
+    /// 只读打开子目录，仅用于枚举/统计大小（回收站统计不需要 DELETE 权限，
+    /// 也不应让其他进程因缺少共享删除而冲突）。
+    pub fn open_child_dir_readonly(&self, name: &[u16]) -> io::Result<Dir> {
+        let handle = Self::nt_open_relative(
+            self.0,
+            name,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_FLAG_OPEN_REPARSE_POINT,
+        )?;
+        Ok(Dir(handle))
+    }
+
     /// 这个句柄指向的是不是 name-surrogate 链接（junction / 目录 symlink）。
     pub fn is_name_surrogate(&self) -> io::Result<bool> {
         let mut info = [0u32; 2];
@@ -953,20 +965,24 @@ pub fn attributes(path: &Path) -> io::Result<u32> {
 /// 子树里文件的总字节数与个数（只看目录列表，不打开文件；不跟随链接）。
 /// `limit` 给定时，累计字节一旦超过它就提前返回（回收站容量检查不必扫完整棵树）。
 pub fn tree_size(dir: &Path, limit: Option<u64>) -> Option<(u64, u64)> {
-    let root = open_dir_handle(dir).ok()?;
+    let root = Arc::new(open_dir_handle(dir).ok()?);
     let mut bytes = 0u64;
     let mut files = 0u64;
-    let mut pending = vec![root];
-    while let Some(current) = pending.pop() {
+    // 栈里存 (父目录句柄, 子目录名)，弹出时才只读打开子目录：
+    // 不能用「一次 list 打开全部兄弟目录」的方式让句柄数随目录宽度爆炸。
+    type Pending = (Arc<Dir>, Option<Box<[u16]>>);
+    let mut pending: Vec<Pending> = vec![(root, None)];
+    while let Some((parent, name)) = pending.pop() {
         if cancel_flag().load(Ordering::Relaxed) {
             return None;
         }
+        let current = match name {
+            Some(name) => Arc::new(parent.open_child_dir_readonly(&name).ok()?),
+            None => parent,
+        };
         for child in current.list().ok()? {
             match child.kind {
-                Kind::Dir => {
-                    let sub = current.open_child_dir(&child.name).ok()?;
-                    pending.push(sub);
-                }
+                Kind::Dir => pending.push((Arc::clone(&current), Some(child.name))),
                 Kind::DirLink => {}
                 Kind::File => {
                     if child.attrs & ATTR_REPARSE == 0 {

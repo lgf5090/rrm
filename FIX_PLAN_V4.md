@@ -77,9 +77,12 @@
 
 - [ ] **T3.1 PF-5 `-v`/TTY 慢路径（阶段性）**：
   - 顺序输出减少逐条 `win::plain` 分配；评估并实现 TTY 只读交接或并行 `-v`（视实现风险选择，至少让无只读项的 TTY `-r` 不再整棵串行或文档明确）。
-- [ ] **T3.2 PF-6 + FN-5 `tree_size` 只读/栈式/复用缓冲（+并行如可行）**：
-  - 新增只读子目录打开（不带 DELETE），`pending` 存 `(Arc<Dir>, name)` 弹出再开；复用 `Dir::list` 缓冲/减少名字分配；ACL 只读子目录不再误报；句柄数受控。
-  - 验收：`--recycle` 目录路径语义测试/单测通过；性能对照记录。
+- [x] **T3.2 PF-6 + FN-5 `tree_size` 只读/栈式/复用缓冲（+并行如可行）**：
+  - 新增 `Dir::open_child_dir_readonly`（`FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE`，无 DELETE，不带备份意图）。
+  - `tree_size` 改成栈存 `(Arc<父目录>, Option<子目录名>)`，弹出时才只读打开子目录；句柄数随深度/在途父目录受控；复用 `Dir::list` 线程本地缓冲。
+  - `Batch::recycle` 复用 `self.sid.as_deref()`，去掉每操作数 clone。
+  - 未做（记录为 T4.7）：`tree_size` 并行扫描与“只累加大小、不物化文件条目名字”的专用迭代器；ACL 实测门控测试待管理员环境。
+  - 验证：`--bin rrm` 55 passed、`rm_basic` 28、`rm_links` 7；clippy 干净。
 - [ ] **T3.3 ENG-1 基准脚本与 `RRM_STATS`（先决可观测性）**：
   - `bench.py` 严格退出码校验、dirs4000/node_modules 语料、更多 trial/交替、CPU/环境记录（至少核心项）；按需加 `RRM_STATS` 计数。
 - [ ] **T3.4 ENG-2/3/4 测试、文档、CI 收尾**：
@@ -93,6 +96,7 @@
 - [ ] **T4.4 FN-4 后半：`mount_target_volume` 长路径/verbatim 查询**：改用 `\\?\` 候选或句柄解析挂载目标，失败时 fail-closed（跳过并提示）；需跨卷 junction 门控测试验证。
 - [ ] **T4.5 ENG-5 完整 `Target` 单入口重构**：合并 `fast`/`Plan` 条件与重复 `fast_dir_root` 调用（消除目录批次后文件操作数剩余的第 3 次 CREATE），作为后续改动前置；纯重构，需 152+ 测试全绿。
 - [ ] **T4.6 FN-9 其余文案**：路径映射/回收站中文错误统一英文 rm 风格（可选 `RRM_LANG=zh`）；多根批次错误按 `(root_index, path)` 排序。
+- [ ] **T4.7 PF-6 进阶**：`tree_size` 并行只读扫描（复用 Walk 或独立工作池）与 size-only 迭代器（不物化文件名）；ACL 只读子目录门控测试。
 
 ## 2. 决策与验证记录
 

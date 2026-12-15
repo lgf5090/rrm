@@ -71,7 +71,7 @@ impl Batch {
     /// 把 `path` 移进它所在卷的回收站；失败时不移动任何东西。
     /// 成功返回（文件数，字节数）。
     pub fn recycle(&mut self, path: &Path) -> Result<(u64, u64), String> {
-        let Some(sid) = self.sid.clone() else {
+        let Some(sid) = self.sid.as_deref() else {
             return Err("读不到当前用户的 SID".to_owned());
         };
         if !self.policy {
@@ -82,7 +82,7 @@ impl Batch {
             return Err("不是带盘符的本地路径".to_owned());
         };
         if !self.volumes.contains_key(&root) {
-            let volume = check_volume(&root, &sid, &mut self.layouts);
+            let volume = check_volume(&root, sid, &mut self.layouts);
             self.volumes.insert(root.clone(), volume);
         }
         let drive = match self.volumes.get_mut(&root) {
