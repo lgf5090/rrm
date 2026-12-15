@@ -84,6 +84,21 @@ fn interactive_once_stays_quiet_for_three_operands() {
 }
 
 #[test]
+fn interactive_once_counts_unmappable_operands_too() {
+    // 3 个有效操作数 + 1 个不可映射操作数 = 4 个参数，GNU 会询问。
+    let sb = Sandbox::new("I-unmappable");
+    let files: Vec<_> = (0..3).map(|i| sb.file(&format!("f{i}.txt"), "x")).collect();
+    let mut args: Vec<String> = vec!["-I".into()];
+    args.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
+    args.push("/".into());
+
+    let out = run(&args, Some("n\n"));
+    assert!(out.stderr_has("remove 4 arguments"), "{}", out.stderr);
+    assert_eq!(out.status, 1, "不可映射的操作数仍应计为失败: {}", out.stderr);
+    assert!(files.iter().all(|f| f.exists()), "拒绝后一个都不该删");
+}
+
+#[test]
 fn interactive_once_asks_for_recursive() {
     let sb = Sandbox::new("I-recursive");
     let file = sb.file("d/a.txt", "x");

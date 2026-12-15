@@ -82,8 +82,9 @@ fn run(options: &Options, operands: &[String]) -> u8 {
     }
 
     // -I：一次性确认。
-    if options.interactive == Interactive::Once && (options.recursive || mapped.len() > 3) {
-        let count = mapped.len();
+    // GNU 按命令行操作数个数判断（包括映射失败/被 preserve-root 拒绝的），不是过滤后的个数。
+    if options.interactive == Interactive::Once && (options.recursive || operands.len() > 3) {
+        let count = operands.len();
         let plural = if count == 1 { "argument" } else { "arguments" };
         let what = if options.recursive {
             format!("{count} {plural} recursively")
