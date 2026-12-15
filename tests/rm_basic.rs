@@ -208,6 +208,7 @@ fn help_and_version_go_to_stdout() {
     assert_eq!(out.status, 0);
     assert!(out.stdout_has("用法: rrm"), "{}", out.stdout);
     assert!(out.stdout_has("--recursive"), "{}", out.stdout);
+    assert!(out.stdout_has("130"), "帮助应列出退出码 130: {}", out.stdout);
 
     let out = run(&["--version"], None);
     assert_eq!(out.status, 0);

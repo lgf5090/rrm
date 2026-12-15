@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
 
 use cli::{Interactive, Options};
 use paths::Mapped;
@@ -91,11 +92,24 @@ fn run(options: &Options, operands: &[String]) -> u8 {
     }
 
     let mut batch = options.recycle.then(|| recycle::Batch::new(options.verbose));
+    let mut cancelled = false;
     for entry in &mapped {
-        status |= remove_operand(entry, options, batch.as_mut());
+        if win::cancel_flag().load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let code = remove_operand(entry, options, batch.as_mut());
+        if code == 130 {
+            cancelled = true;
+            break;
+        }
+        status |= code;
     }
     if let Some(batch) = &batch {
         batch.finish();
+    }
+    if cancelled {
+        return 130;
     }
     status
 }
@@ -271,6 +285,9 @@ fn recycle_one(
             0
         }
         Err(why) => {
+            if win::cancel_flag().load(Ordering::Relaxed) {
+                return 130;
+            }
             eprintln!("rrm: cannot remove '{}': {why}", map.show(path));
             1
         }

@@ -566,6 +566,9 @@ pub fn tree_size(dir: &Path) -> Option<(u64, u64)> {
     let mut files = 0u64;
     let mut pending = vec![dir.to_path_buf()];
     while let Some(current) = pending.pop() {
+        if cancel_flag().load(Ordering::Relaxed) {
+            return None;
+        }
         for child in list(&current).ok()? {
             match child.kind {
                 Kind::Dir => pending.push(current.join(&child.name)),
