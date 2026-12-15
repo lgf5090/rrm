@@ -275,7 +275,7 @@ fn fast_dir_root(map: &Mapped, options: &Options) -> Option<PathBuf> {
     if refuses_dot(&map.display) {
         return None;
     }
-    let path = absolute(&map.path);
+    let path = map.base().to_path_buf();
     if is_relative_operand(&map.display) && is_cwd_or_ancestor(&path) {
         return None;
     }
@@ -304,7 +304,7 @@ fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::B
         );
         return 1;
     }
-    let path = absolute(&map.path);
+    let path = map.base().to_path_buf();
     // 纵深防御：相对写法的操作数绝对化后若正好落在当前目录或其祖先上，同样拒绝。
     if is_relative_operand(&map.display) && is_cwd_or_ancestor(&path) {
         eprintln!(
@@ -317,28 +317,64 @@ fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::B
     // 所有文件系统操作都走 `\\?\`：超过 MAX_PATH、行尾点/空格这类名字才操作得了；
     // 显示与写进 `$I` 的仍然是普通路径。
     let native = win::verbatim_absolute(&path);
-    let (attrs, tag) = match win::attribute_tag(&native) {
-        Ok(pair) => pair,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if options.force {
-                return 0;
+    let no_prompt = options.interactive == Interactive::Never
+        && (options.force || !stdin_is_terminal())
+        && batch.is_none();
+    // 无询问的顶层文件/链接：一次打开同时完成判型与删除（只读由 Ex 忽略）。
+    // 申请 DELETE 被拒（例如目录没有 DELETE ACL）时退回仅判型的旧路径，语义不变。
+    let entry = if no_prompt {
+        match win::Entry::open(&native, true) {
+            Ok(entry) => Some(entry),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if options.force {
+                    return 0;
+                }
+                eprintln!(
+                    "{}: cannot remove {}: No such file or directory",
+                    prog(),
+                    quote(&map.show(&path))
+                );
+                return 1;
             }
-            eprintln!(
-                "{}: cannot remove {}: No such file or directory",
-                prog(),
-                quote(&map.show(&path))
-            );
-            return 1;
+            Err(e) if e.raw_os_error() == Some(5) => None,
+            Err(e) => {
+                eprintln!(
+                    "{}: cannot remove {}: {}",
+                    prog(),
+                    quote(&map.show(&path)),
+                    reason(&e)
+                );
+                return 1;
+            }
         }
-        Err(e) => {
-            eprintln!(
-                "{}: cannot remove {}: {}",
-                prog(),
-                quote(&map.show(&path)),
-                reason(&e)
-            );
-            return 1;
-        }
+    } else {
+        None
+    };
+    let (attrs, tag) = match entry.as_ref() {
+        Some(entry) => (entry.attrs, entry.tag),
+        None => match win::attribute_tag(&native) {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if options.force {
+                    return 0;
+                }
+                eprintln!(
+                    "{}: cannot remove {}: No such file or directory",
+                    prog(),
+                    quote(&map.show(&path))
+                );
+                return 1;
+            }
+            Err(e) => {
+                eprintln!(
+                    "{}: cannot remove {}: {}",
+                    prog(),
+                    quote(&map.show(&path)),
+                    reason(&e)
+                );
+                return 1;
+            }
+        },
     };
     let kind = ItemKind::of(attrs, tag);
 
@@ -349,15 +385,17 @@ fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::B
         if let Some(batch) = batch {
             return recycle_one(map, &path, batch, options);
         }
-        let result = if kind == ItemKind::Link {
-            // 目录链接 / junction 要用 RemoveDirectory，文件链接用 DeleteFile。
-            if attrs & win::ATTR_DIRECTORY != 0 {
-                fs::remove_dir(&native)
-            } else {
-                fs::remove_file(&native)
-            }
-        } else {
-            purge::delete_file(&native)
+        let result = match entry {
+            Some(entry) => entry.delete().or_else(|e| {
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(50 | 87))
+                {
+                    delete_top_without_handle(kind, attrs, &native)
+                } else {
+                    Err(e)
+                }
+            }),
+            None => delete_top_without_handle(kind, attrs, &native),
         };
         return match result {
             Ok(()) => {
@@ -372,6 +410,8 @@ fn remove_operand(map: &Mapped, options: &Options, batch: Option<&mut recycle::B
             }
         };
     }
+    // 目录分支不保留 Entry（其 DELETE 句柄由目录引擎重新打开/接管）。
+    drop(entry);
 
     // 目录
     if !options.recursive && !options.dir {
@@ -617,6 +657,20 @@ fn ask(question: &str) -> bool {
     }
 }
 
+/// 旧路径删除顶层非目录条目（Entry 不可用或 Ex 删除失败后的安全回退）。
+fn delete_top_without_handle(kind: ItemKind, attrs: u32, native: &Path) -> io::Result<()> {
+    if kind == ItemKind::Link {
+        // 目录链接 / junction 要用 RemoveDirectory，文件链接用 DeleteFile。
+        if attrs & win::ATTR_DIRECTORY != 0 {
+            fs::remove_dir(native)
+        } else {
+            fs::remove_file(native)
+        }
+    } else {
+        purge::delete_file(native)
+    }
+}
+
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -705,8 +759,19 @@ fn is_volume_root(path: &Path) -> bool {
     if abs.parent().is_none() {
         return true;
     }
-    // 设备路径（\\?\GLOBALROOT\Device\HarddiskVolumeN 等）没有普通父目录语义：
-    // 卷根的 VOLUME_NAME_NONE 最终路径就是 "\"，任何写法都绕不过去。
+    // 普通盘符路径只要还有父目录就不可能是卷根；只有设备/verbatim 别名命名空间
+    // （\\?\GLOBALROOT、\\?\Volume{} 等）或 UNC 根才需要打开句柄看最终路径。
+    if matches!(
+        abs.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+            )
+    ) {
+        return false;
+    }
+    // 设备路径没有普通父目录语义：卷根的 VOLUME_NAME_NONE 最终路径就是 "\"。
     win::final_path_no_volume(&abs).is_some_and(|final_path| final_path.as_os_str() == "\\")
 }
 

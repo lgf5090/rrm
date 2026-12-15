@@ -541,6 +541,76 @@ pub fn attribute_tag(path: &Path) -> io::Result<(u32, u32)> {
     Ok((attrs, tag))
 }
 
+/// 一个已经打开的顶层条目：同一个句柄既用于判型（属性/重解析 tag），也可直接标记删除。
+/// 用于没有交互询问的顶层文件/链接，避免“查属性开一次、删除再开一次”。
+pub struct Entry {
+    handle: isize,
+    pub attrs: u32,
+    pub tag: u32,
+}
+
+impl Entry {
+    /// 打开 `path`（不跟随最终重解析点）。`delete` 为真时申请 DELETE 权限并可用于删除；
+    /// 仅判型时可传 false（用于权限不足的降级路径）。
+    pub fn open(path: &Path, delete: bool) -> io::Result<Self> {
+        let name = wide(path);
+        let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE | if delete { DELETE } else { 0 };
+        // SAFETY: name 以 0 结尾；share 全开；BACKUP_SEMANTICS 用于打开目录句柄，
+        // OPEN_REPARSE_POINT 确保拿到的是链接本身。
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
+        if handle == INVALID {
+            return Err(io::Error::last_os_error());
+        }
+        let mut info = [0u32; 2];
+        // SAFETY: handle 有效；info 8 字节 == FILE_ATTRIBUTE_TAG_INFO。
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_ATTRIBUTE_TAG_INFO_CLASS,
+                info.as_mut_ptr().cast(),
+                std::mem::size_of::<[u32; 2]>() as u32,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: handle 由本函数打开，只关闭一次。
+            unsafe { CloseHandle(handle) };
+            return Err(error);
+        }
+        let attrs = info[0];
+        let tag = if attrs & ATTR_REPARSE != 0 {
+            info[1]
+        } else {
+            0
+        };
+        Ok(Self { handle, attrs, tag })
+    }
+
+    /// 标记删除并关闭最后一个引用（POSIX 语义 + 忽略只读）。
+    pub fn delete(self) -> io::Result<()> {
+        let mut status = IoStatusBlock::default();
+        mark_delete(self.handle, &mut status)
+        // self 在此之后 Drop，关闭句柄。
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        // SAFETY: handle 由本类型持有，只关闭一次。
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
 /// 一个打开的目录句柄，用来按名字删它里面的条目、列它、打开子目录。关闭时自动 `CloseHandle`。
 pub struct Dir(isize);
 
