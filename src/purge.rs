@@ -401,15 +401,21 @@ impl Walk<'_> {
             };
             let mut queue = self.queue.lock().unwrap();
             queue.active -= 1;
-            let work = !queue.files.is_empty() || !queue.folders.is_empty();
-            let share = !queue.files.is_empty() || (self.across && queue.folders.len() > 1);
-            // 唤醒条件：没有线程在干了，或者还有活且允许多线程。
-            // allowed == 1 且有线程在干时不必唤醒——它自己会接着拿下一个任务，
-            // 把等待中的 helper 叫醒只会让它们看一眼再睡回去。
-            let wake = queue.active == 0 || (work && queue.allowed > 1);
+            let finished = queue.active == 0 || queue.cancelled;
+            let spare = queue.allowed > queue.active;
+            let has_files = !queue.files.is_empty();
+            let has_folders = !queue.folders.is_empty();
+            let share = has_files || (self.across && queue.folders.len() > 1);
+            // 收尾/取消要叫醒所有等待者退出。
+            // 只完成一个任务时：通常只需叫醒一个（空出的槽位）；
+            // 唯一例外是 `across=false` 且只剩目录任务——只有 Caller 能领，必须全唤醒。
+            let wake_all = finished || (spare && !has_files && has_folders && !self.across);
+            let wake_one = spare && !wake_all && (has_files || (self.across && has_folders));
             drop(queue);
-            if wake {
+            if wake_all {
                 self.changed.notify_all();
+            } else if wake_one {
+                self.changed.notify_one();
             }
             if who == Who::Alone && seen >= PARALLEL_MIN && share {
                 return true;

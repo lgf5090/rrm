@@ -48,9 +48,10 @@
   - 线程本地复用 64 KiB 缓冲（`thread_local! RefCell<Vec<u64>>`，避免每目录分配清零），不改变 `Dir::list()` 对外语义。
   - 验收：现有测试全绿；基准 dirs4000 默认相对 -j1 改善（记录同轮数据）。
   - 验证：`cargo test --bin rrm` 54 passed；clippy 干净；实现为 `LIST_BUFFER` 线程本地 64 KiB 复用（首次按需分配）。
-- [ ] **T2.2 PF-2 唤醒惊群收敛**：
-  - `work()` 仅 `finished`（active==0/cancelled）`notify_all`；其他情况有空槽 `notify_one`；`paced()` 升档按新增槽 `notify_one`；避免 `empty()` 后重复全唤醒。
-  - 验收：压力测试/超时测试通过（无丢失唤醒/死锁），`-j 32` + 多目录测试通过。
+- [x] **T2.2 PF-2 唤醒惊群收敛**：
+  - `work()` 仅 `finished`（active==0/cancelled）`notify_all`；有空槽且可领任务时 `notify_one`；`across=false` 且只剩目录任务时 `notify_all`（只有 Caller 能领，避免丢失唤醒）；`empty()` 后不再无条件全唤醒。
+  - 决策：`paced()` 升档保留 `notify_all`（整次运行仅偶发几次，且等待者角色不同，`notify_one` 可能叫错 helper 导致 Caller 饿死；收益可忽略）。
+  - 验证：`rm_engine` 8 passed（含 300 兄弟目录/200 层深树/超时测试）；`--bin rrm` 54 passed；clippy 干净。
 - [ ] **T2.3 FN-2 + FN-4 + FN-10 顺序引擎语义**：
   - `Frame` 增 `blocked`：删除失败、descend 被拒、`--one-file-system` 跳过 → blocked 传播，不重复报祖先、不再询问祖先；文件 `-i` 被拒保持与 Git rm 实测一致（不设 blocked）。
   - 空目录 `-i` 只问 `remove directory`（先 `list()` 判空；非空才 descend 询问）；顶层与树内统一。
