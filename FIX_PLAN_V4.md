@@ -83,8 +83,10 @@
   - `Batch::recycle` 复用 `self.sid.as_deref()`，去掉每操作数 clone。
   - 未做（记录为 T4.7）：`tree_size` 并行扫描与“只累加大小、不物化文件条目名字”的专用迭代器；ACL 实测门控测试待管理员环境。
   - 验证：`--bin rrm` 55 passed、`rm_basic` 28、`rm_links` 7；clippy 干净。
-- [ ] **T3.3 ENG-1 基准脚本与 `RRM_STATS`（先决可观测性）**：
-  - `bench.py` 严格退出码校验、dirs4000/node_modules 语料、更多 trial/交替、CPU/环境记录（至少核心项）；按需加 `RRM_STATS` 计数。
+- [x] **T3.3 ENG-1 基准脚本与 `RRM_STATS`（先决可观测性，核心项）**：
+  - `bench.py`：任一退出码非 0 立即抛错；默认 trials=3；输出 `median/min/MAD/runs_ms/codes` 与子进程 CPU 中位（`OpenProcess`+`GetProcessTimes`）；新增 `dirs` 语料（quick 1,000 目录×2，完整 4,000×2）与 `cmd rd` 基线；`-j 8` 换 `-j 4`；JSON 记录 git HEAD、exe SHA-256、平台/CPU/UTC；保留 `--baseline`。
+  - 未做（记录为 T4.8）：`--baseline` 二进制的真正 A/B 交替、node_modules 深层/大量操作数/`--recycle` 语料、系统忙碌率/Defender 状态采集、`RRM_STATS` 运行时计数器。
+  - 验证：`python -m py_compile scripts/bench.py`、`--help`、`run_once` 冒烟（CPU 时间可读）；未在本机重跑整套基准（耗时长）。
 - [ ] **T3.4 ENG-2/3/4 测试、文档、CI 收尾**：
   - 补齐本轮新增测试；README 漂移修正（MSRV、回收站描述、二进制大小、ping）；CI MSRV/`--locked`/probe；`cargo fmt --check`。
 
@@ -97,6 +99,7 @@
 - [ ] **T4.5 ENG-5 完整 `Target` 单入口重构**：合并 `fast`/`Plan` 条件与重复 `fast_dir_root` 调用（消除目录批次后文件操作数剩余的第 3 次 CREATE），作为后续改动前置；纯重构，需 152+ 测试全绿。
 - [ ] **T4.6 FN-9 其余文案**：路径映射/回收站中文错误统一英文 rm 风格（可选 `RRM_LANG=zh`）；多根批次错误按 `(root_index, path)` 排序。
 - [ ] **T4.7 PF-6 进阶**：`tree_size` 并行只读扫描（复用 Walk 或独立工作池）与 size-only 迭代器（不物化文件名）；ACL 只读子目录门控测试。
+- [ ] **T4.8 ENG-1 进阶**：基准 A/B 交替、node_modules/大量文件操作数/`--recycle` 语料、Defender/系统负载采集、`RRM_STATS` 原子计数器（open/list/set_disp/fallback/wakes/pace）。
 
 ## 2. 决策与验证记录
 
