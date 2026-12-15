@@ -153,7 +153,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T1.6 `-f` 映射失败静默 + 错误文案去重（F-5） | 1 | P1 | T0.1 | `[x]` | 0.5h | 0.3h | | 2026-12-15 | fix(cli): -f 忽略映射失败的操作数，映射错误不再重复操作数（F-5） | 2 个新集成用例 |
 | T1.7 只读目录：顺序路径与 `-d` 用 `delete_dir`（F-1） | 1 | P0 | T0.1 | `[x]` | 1h | 0.4h | | 2026-12-15 | fix(purge): 顺序路径与 -d 删除只读目录时清理只读属性（F-1） | Git rm 差分通过 |
 | T1.8 `-I` 计数用全部操作数（F-6） | 1 | P1 | T0.1 | `[x]` | 0.5h | 0.2h | | 2026-12-15 | fix(cli): -I 按全部操作数计数（F-6） | 3 有效 + 1 不可映射用例 |
-| T1.9 文案/杂项：`--permanent`、`-j` 统一、`SHCNE_UPDATEDIR`、`list` 边界（F-15/R-2/R-5） | 1 | P1 | T0.1 | `[ ]` | 1h | | | | | |
+| T1.9 文案/杂项：`--permanent`、`-j` 统一、`SHCNE_UPDATEDIR`、`list` 边界（F-15/R-2/R-5） | 1 | P1 | T0.1 | `[x]` | 1h | 0.5h | | 2026-12-15 | fix: 回收站文案/通知、-j 上限统一 32、list 边界（F-15） | 4 项小修 |
 | T1.10 默认关闭后台 I/O 模式 + `--nice`（P-7） | 1 | P1 | T0.2 | `[ ]` | 2h | | | | | 先基准 |
 | T1.11 shell32/advapi32 按需加载 + `crt-static`（P-11） | 1 | P1 | T0.1 | `[ ]` | 3h | | | | | |
 | T1.12 MSRV 1.88 + 补 LICENSE（E-1/E-2） | 1 | P1 | T0.1 | `[ ]` | 0.5h | | | | | |
@@ -441,7 +441,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **新增测试**：`tests/rm_interactive.rs` 增加 3 有效 + `/` 的用例（答 `n` 与 `y`）。
 - **进度记录**：2026-12-15 完成。`run()` 的 `-I` 条件与 `count` 改用 `operands.len()`；新增 `interactive_once_counts_unmappable_operands_too`（3 有效 + `/` → 询问 `remove 4 arguments`，答 `n` 后文件保留、退出码 1）。`cargo test` 112 passed，clippy 干净。
 
-### T1.9 文案与杂项（F-15 / R-2 / R-5） `[ ]`
+### T1.9 文案与杂项（F-15 / R-2 / R-5） `[x]`
 
 - **优先级/预计/依赖**：P1 / 1h / T0.1
 - **改动清单**：
@@ -458,7 +458,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   4. `win.rs:348` `unwrap_or(0)` → `unwrap_or(data.name.len())`。
   5. `main.rs:30-34` 进度清行 `" ".repeat(48)` 保留（仅计数极大时不够宽），在代码加注释说明。
 - **验收标准**：上述点各自可验证；现有测试通过。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。① `recycle.rs` 超限文案改为"去掉 --recycle 直接永久删除"；② `cli.rs` `parse_threads` 收紧到 `1..=32`，HELP 与 README 同步（引擎 `clamp(1, 32)` 不变），单测加 `-j 33` / `--threads=64` 拒绝；③ `win.rs` 新增 `SHCNE_UPDATEDIR` + `notify_updated`，`Batch::finish` 对父目录改发该事件；④ `list()` 的 NUL 扫描 `unwrap_or(0)` → `unwrap_or(data.name.len())`。`cargo test` 112 passed，clippy 干净。
 
 ### T1.10 默认关闭后台 I/O 模式 + `--nice`（P-7） `[ ]`
 

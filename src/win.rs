@@ -49,6 +49,7 @@ const HKEY_CURRENT_USER: isize = -2147483647;
 const HKEY_LOCAL_MACHINE: isize = -2147483646;
 const SHCNE_DELETE: i32 = 0x4;
 const SHCNE_RMDIR: i32 = 0x10;
+const SHCNE_UPDATEDIR: i32 = 0x1000;
 const SHCNF_PATHW: u32 = 0x0005;
 const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
@@ -406,7 +407,7 @@ pub fn list(dir: &Path) -> io::Result<Vec<Child>> {
     }
     let mut out = Vec::new();
     loop {
-        let end = data.name.iter().position(|&c| c == 0).unwrap_or(0);
+        let end = data.name.iter().position(|&c| c == 0).unwrap_or(data.name.len());
         let units = &data.name[..end];
         // `.` 与 `..` 不是条目。
         if !units.is_empty() && !is_dot(units) {
@@ -945,6 +946,13 @@ pub fn notify_removed(path: &Path, is_dir: bool) {
     let event = if is_dir { SHCNE_RMDIR } else { SHCNE_DELETE };
     // SAFETY: 路径以 0 结尾，调用期间存活。
     unsafe { SHChangeNotify(event, SHCNF_PATHW, path.as_ptr().cast(), ptr::null()) };
+}
+
+/// 告诉资源管理器：这个目录的内容变了（目录本身还在）。
+pub fn notify_updated(path: &Path) {
+    let path = wide(&plain(path));
+    // SAFETY: 路径以 0 结尾，调用期间存活。
+    unsafe { SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, path.as_ptr().cast(), ptr::null()) };
 }
 
 /// 让桌面的回收站图标按“非空”重画。这个函数只在 shell32 的导出表里（导入库没有），

@@ -108,7 +108,7 @@ impl Batch {
             let max = u64::from(max_mb).saturating_mul(1024 * 1024);
             if size > max {
                 return Err(format!(
-                    "大于该盘回收站上限（{} MB），Windows 会直接永久删除它；需要的话用 --permanent",
+                    "大于该盘回收站上限（{} MB），Windows 会直接永久删除它；需要的话去掉 --recycle 直接永久删除",
                     max_mb
                 ));
             }
@@ -139,7 +139,7 @@ impl Batch {
             folders.sort_unstable();
             folders.dedup();
             for folder in folders {
-                win::notify_removed(folder, true);
+                win::notify_updated(folder);
             }
         } else {
             for (path, is_dir) in &self.moved {

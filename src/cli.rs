@@ -27,7 +27,7 @@ pub const HELP: &str = "\
 rrm 扩展:
       --recycle         不永久删除，改为移入回收站（目录需配合 -r）
                         （一次改名 + 一条 $I 记录，不逐个打开文件）
-  -j, --threads=N       递归删除的线程上限（默认 4，自适应会在此基础上降低）
+  -j, --threads=N       递归删除的线程上限（1–32，默认 4，自适应会在此基础上降低）
   -q, --quiet           不显示进度行（默认只在终端显示）
 
 路径写法（三种都支持）:
@@ -196,7 +196,7 @@ fn next_value<I: Iterator<Item = OsString>>(args: &mut I, option: &str) -> Resul
 
 fn parse_threads(value: &str) -> Result<usize, String> {
     match value.parse::<usize>() {
-        Ok(n) if (1..=64).contains(&n) => Ok(n),
+        Ok(n) if (1..=32).contains(&n) => Ok(n),
         _ => Err(format!("rrm: invalid thread count '{value}'")),
     }
 }
@@ -284,6 +284,8 @@ mod tests {
         assert_eq!(options(&["-j6", "x"]).threads, 6);
         assert_eq!(options(&["--threads=6", "x"]).threads, 6);
         assert!(parse_args(&["-j", "0", "x"]).is_err());
+        assert!(parse_args(&["-j", "33", "x"]).is_err());
+        assert!(parse_args(&["--threads=64", "x"]).is_err());
         assert!(parse_args(&["-j"]).is_err());
     }
 
