@@ -635,15 +635,32 @@ fn report(map: &Mapped, path: &Path, error: &io::Error) {
     );
 }
 
-/// 把常见的 Win32 错误说成 rm 用的话，其余保留系统原文（例如“文件正被占用”）。
+/// 把常见的 Win32 错误说成 rm 用的话；其余保留系统原文（去掉 Rust 追加的 `(os error N)`）。
 fn reason(error: &io::Error) -> String {
-    match error.raw_os_error() {
-        Some(2 | 3) => "No such file or directory".to_owned(),
-        Some(5) => "Permission denied".to_owned(),
-        Some(145) => "Directory not empty".to_owned(),
-        Some(206) => "File name too long".to_owned(),
-        _ => error.to_string(),
+    let mapped = match error.raw_os_error() {
+        Some(2 | 3 | 303) => Some("No such file or directory"),
+        Some(5 | 1920) => Some("Permission denied"),
+        Some(19) => Some("Read-only file system"),
+        Some(32 | 33) => Some("Device or resource busy"),
+        Some(123) => Some("Invalid argument"),
+        Some(145) => Some("Directory not empty"),
+        Some(206) => Some("File name too long"),
+        Some(267) => Some("Not a directory"),
+        _ => None,
+    };
+    match mapped {
+        Some(text) => text.to_owned(),
+        None => strip_os_error_suffix(error.to_string()),
     }
+}
+
+fn strip_os_error_suffix(mut text: String) -> String {
+    if text.ends_with(')')
+        && let Some(at) = text.rfind(" (os error ")
+    {
+        text.truncate(at);
+    }
+    text
 }
 
 /// 只在交互时从 stdin 读一行；EOF 视为“不”。
@@ -874,5 +891,13 @@ mod tests {
         assert_eq!(reason(&denied), "Permission denied");
         let not_empty = io::Error::from_raw_os_error(145);
         assert_eq!(reason(&not_empty), "Directory not empty");
+        let busy = io::Error::from_raw_os_error(32);
+        assert_eq!(reason(&busy), "Device or resource busy");
+        let not_dir = io::Error::from_raw_os_error(267);
+        assert_eq!(reason(&not_dir), "Not a directory");
+        assert_eq!(
+            strip_os_error_suffix("something failed (os error 32)".to_owned()),
+            "something failed"
+        );
     }
 }

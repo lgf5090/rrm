@@ -97,6 +97,8 @@ fn a_tree_that_cannot_be_emptied_reports_and_keeps_going() {
 
     assert_eq!(out.status, 1, "{}", out.stderr);
     assert!(out.stderr_has("locked.txt"), "{}", out.stderr);
+    assert!(out.stderr_has("Device or resource busy"), "{}", out.stderr);
+    assert!(!out.stderr_has("(os error"), "{}", out.stderr);
     assert!(!sb.exists("d/free.txt"), "其余文件应当删掉");
 }
 

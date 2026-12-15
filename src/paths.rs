@@ -135,7 +135,7 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
     // 只返回原因；操作数原文由调用方（main）统一包进 "cannot remove '{text}': {why}"。
     let fail = |why: &str| Err(why.to_owned());
     if text.is_empty() {
-        return fail("空路径");
+        return fail("No such file or directory");
     }
     // 正斜杠 UNC 写法 `//server/share/x`，以及 `//?/C:/x` 归一化成 `\\?\C:\x`。
     if text.starts_with("//") && text[2..].chars().any(|c| c != '/') {

@@ -68,9 +68,10 @@
   - `fast_dir_root`/`remove_operand` 复用 `Mapped::base()`，不再重复 `std::path::absolute`；`is_volume_root` 对普通盘符/VerbatimDisk 有父目录时不再打开句柄（仅设备/UNC 类才查最终路径）。
   - 静态计数结果：`rrm -f file` 2→**1** CREATE；`rrm -rf file` 5→**2**（无前导目录批次）；紧跟目录批次后 7→**3**（`fast_dir_root` 仍会在内外层各判一次，见 T4.5）。
   - 验证：`rm_basic` 28、`rm_links` 7、`rm_guards` 13、`rm_paths` 14 passed；clippy 干净。
-- [ ] **T2.6 FN-9 错误文案与空操作数（高频部分）**：
-  - `reason()` 增加 32/33/19/123/267/303/1920 等映射，去除 `(os error N)` 后缀；空操作数输出 `No such file or directory`。
-  - 多根错误排序按根序（若未在重构中一并完成）。差分测试锁定文件/空操作数。
+- [x] **T2.6 FN-9 错误文案与空操作数（高频部分）**：
+  - `reason()` 增加 2/3/303、5/1920、19、32/33、123、145、206、267 映射；未映射错误去掉 `(os error N)` 后缀；空操作数输出 `No such file or directory`（`-f` 仍静默）。
+  - 未做（记录为 T4.6）：路径映射/回收站其余中文提示统一英文（可选 `RRM_LANG`）；多根批次错误按根序而非路径排序。
+  - 验证：`rm_engine` 锁定文件用例断言 `Device or resource busy` 且无 `(os error`；`rm_basic` 28、`--bin rrm` 55 passed；clippy 干净。
 
 ### 阶段 P2：慢路径与回收站
 
@@ -91,6 +92,7 @@
 - [ ] **T4.3 PF-7 Node 懒路径/槽位复用、PF-8 调速对照、PF-9 流式枚举、SEC-8 备份语义**：实验/条件项，至少记录复现方法与不做理由。
 - [ ] **T4.4 FN-4 后半：`mount_target_volume` 长路径/verbatim 查询**：改用 `\\?\` 候选或句柄解析挂载目标，失败时 fail-closed（跳过并提示）；需跨卷 junction 门控测试验证。
 - [ ] **T4.5 ENG-5 完整 `Target` 单入口重构**：合并 `fast`/`Plan` 条件与重复 `fast_dir_root` 调用（消除目录批次后文件操作数剩余的第 3 次 CREATE），作为后续改动前置；纯重构，需 152+ 测试全绿。
+- [ ] **T4.6 FN-9 其余文案**：路径映射/回收站中文错误统一英文 rm 风格（可选 `RRM_LANG=zh`）；多根批次错误按 `(root_index, path)` 排序。
 
 ## 2. 决策与验证记录
 

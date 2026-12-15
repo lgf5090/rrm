@@ -36,7 +36,11 @@ fn force_ignores_empty_and_unmappable_operands() {
 fn mapping_errors_mention_the_operand_once() {
     let out = run(&[""], None);
     assert_eq!(out.status, 1);
-    assert!(out.stderr_has("cannot remove '': 空路径"), "{}", out.stderr);
+    assert!(
+        out.stderr_has("cannot remove '': No such file or directory"),
+        "{}",
+        out.stderr
+    );
 
     let out = run(&["/definitely/not/here"], None);
     assert_eq!(out.status, 1);
