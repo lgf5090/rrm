@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -24,7 +24,7 @@ use crate::win;
 /// 写入并接受的 `$I` 记录版本（Windows 10 / 11）。
 const VERSION: i64 = 2;
 /// 看几条已有记录来判断这个回收站的布局。
-const PROBE_RECORDS: usize = 8;
+const PROBE_RECORDS: usize = 64;
 /// 超过这么多项就不逐项通知外壳，改成每个原文件夹通知一次。
 const NOTIFY_ITEMS: usize = 64;
 
@@ -116,9 +116,7 @@ impl Batch {
                 ));
             }
         }
-        if place(&verbatim, &drive.bin, size, &absolute, self.verbose).is_none() {
-            return Err("改名到回收站失败（文件可能正被占用）".to_owned());
-        }
+        place(&verbatim, &drive.bin, size, &absolute, self.verbose)?;
         self.moved.push((absolute, is_dir));
         self.files += files;
         self.bytes = self.bytes.saturating_add(size);
@@ -211,34 +209,62 @@ fn layout_ok(bin: &Path, cache: &mut HashMap<PathBuf, bool>) -> bool {
 }
 
 /// 写 `$I` 记录，再把条目改名进回收站。任何一步失败都不留下半条记录。
-fn place(path: &Path, bin: &Path, size: u64, shown: &Path, verbose: bool) -> Option<PathBuf> {
+/// 外层最多重试 8 次：`create_new` 撞名（其他进程同时写记录）就换一组随机名。
+fn place(
+    path: &Path,
+    bin: &Path,
+    size: u64,
+    shown: &Path,
+    verbose: bool,
+) -> Result<PathBuf, String> {
     let ext = extension(path);
-    let (info, item) = free_names(bin, &ext)?;
     let record = encode(VERSION, size, win::now_filetime(), &win::plain(shown));
-    // 记录必须先完整落盘，然后才可以动条目。
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&info)
-        .and_then(|mut file| file.write_all(&record));
-    let complete = fs::symlink_metadata(&info)
-        .ok()
-        .is_some_and(|meta| meta.len() == record.len() as u64);
-    if written.is_err() || !complete {
-        let _ = fs::remove_file(&info);
-        if verbose {
-            eprintln!("  {}：$I 记录没写成功", shown.display());
+    for _ in 0..8 {
+        let Some((info, item)) = free_names(bin, &ext) else {
+            return Err("回收站里找不到可用的 $R 名字（连续撞名）".to_owned());
+        };
+        // 记录必须先完整落盘，然后才可以动条目。
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info)
+        {
+            Ok(mut file) => {
+                let written = file.write_all(&record);
+                let complete = fs::symlink_metadata(&info)
+                    .ok()
+                    .is_some_and(|meta| meta.len() == record.len() as u64);
+                if written.is_err() || !complete {
+                    let _ = fs::remove_file(&info);
+                    if verbose {
+                        eprintln!("  {}：$I 记录没写成功", shown.display());
+                    }
+                    return Err("$I 记录没写成功".to_owned());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                if verbose {
+                    eprintln!("  {}：$I 记录没写成功 {error}", shown.display());
+                }
+                return Err(format!("$I 记录没写成功: {error}"));
+            }
         }
-        return None;
-    }
-    if let Err(error) = win::move_no_replace(path, &item) {
-        let _ = fs::remove_file(&info);
-        if verbose {
-            eprintln!("  {}：改名失败 {error}", shown.display());
+        if let Err(error) = win::move_no_replace(path, &item) {
+            let _ = fs::remove_file(&info);
+            if verbose {
+                eprintln!("  {}：改名失败 {error}", shown.display());
+            }
+            return Err(format!(
+                "改名到回收站失败（文件可能正被占用）: {error}"
+            ));
         }
-        return None;
+        return Ok(item);
     }
-    Some(item)
+    if verbose {
+        eprintln!("  {}：$I 名字连续撞名", shown.display());
+    }
+    Err("回收站里 $I 名字连续撞名（8 次），未移动文件".to_owned())
 }
 
 /// 条目名里从最后一个点开始的部分（与 Windows 一致；`.gitignore` 整个保留）。
@@ -296,4 +322,85 @@ fn encode(version: i64, size: u64, deleted: i64, path: &Path) -> Vec<u8> {
         out.extend_from_slice(&unit.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rrm-recycle-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn encode_layout_matches_version2_record() {
+        let path = Path::new(r"C:\a\b.txt");
+        let bytes = encode(2, 1234, 0x1122_3344_5566_7788, path);
+        // "C:\a\b.txt" 10 个 UTF-16 单元 + 结尾 0。
+        assert_eq!(bytes.len(), 28 + 2 * 11);
+        assert_eq!(i64::from_le_bytes(bytes[0..8].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 1234);
+        assert_eq!(
+            i64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+        assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 11);
+        let mut units = Vec::new();
+        let mut i = 28;
+        while i + 1 < bytes.len() {
+            units.push(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+            i += 2;
+        }
+        assert_eq!(units[10], 0);
+        assert_eq!(String::from_utf16(&units[..10]).unwrap(), r"C:\a\b.txt");
+    }
+
+    #[test]
+    fn extension_matches_windows_rules() {
+        assert_eq!(extension(Path::new(".gitignore")), ".gitignore");
+        assert_eq!(extension(Path::new(r"C://dir//a.tar.gz")), ".gz");
+        assert_eq!(extension(Path::new("noext")), "");
+        assert_eq!(extension(Path::new("foo.")), ".");
+    }
+
+    #[test]
+    fn free_names_are_unique_paired_and_keep_the_extension() {
+        let dir = temp_dir("free-names");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            let (info, item) = free_names(&dir, ".txt").unwrap();
+            let info_name = info.file_name().unwrap().to_string_lossy().into_owned();
+            let item_name = item.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(info_name.starts_with("$I") && info_name.ends_with(".txt"));
+            assert!(item_name.starts_with("$R") && item_name.ends_with(".txt"));
+            assert_eq!(info_name[2..8], item_name[2..8], "同 tag");
+            assert_eq!(info_name.len(), 2 + 6 + 4);
+            assert!(seen.insert(info_name.clone()), "名字不能重复");
+            // 造出这个 $I，下一次必须避开已存在名字。
+            fs::write(&info, b"x").unwrap();
+        }
+        for name in &seen {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn layout_ok_checks_the_record_version() {
+        let dir = temp_dir("layout");
+        fs::write(dir.join("$IAAAAAA.txt"), 2i64.to_le_bytes()).unwrap();
+        assert!(layout_ok(&dir, &mut HashMap::new()));
+        fs::write(dir.join("$IBBBBBB.txt"), 1i64.to_le_bytes()).unwrap();
+        assert!(!layout_ok(&dir, &mut HashMap::new()));
+        // 不足 8 字节 / 读不到按非 v2 处理。
+        fs::write(dir.join("$ICCCCCC.txt"), b"short").unwrap();
+        assert!(!layout_ok(&dir, &mut HashMap::new()));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

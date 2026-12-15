@@ -156,10 +156,10 @@ rrm --recycle -v f.txt
 只有在“与 Windows 行为等价”时才走快路径，否则**该路径不会被动**，并说明原因
 （绝不偷偷改成永久删除）：
 
-- 本地固定 NTFS 卷；
+- 本地固定 NTFS 卷（ReFS/Dev Drive 上的回收站行为尚未验证，暂不走快路径）；
 - 当前用户的回收站文件夹已存在（至少删过一次东西让 Windows 建好它），
   且确实属于本人 / SYSTEM / Administrators、不是链接；
-- 回收站里已有的 `$I` 记录都是版本 2；
+- 回收站里已有的 `$I` 记录都是版本 2（最多抽查 64 条）；
 - 没有组策略禁用回收站或给它设上限；
 - 该盘没有设置“不移动到回收站”（`NukeOnDelete`）；
 - 单项不超过该盘回收站的 `MaxCapacity`；
@@ -167,7 +167,8 @@ rrm --recycle -v f.txt
 - 改名成功（文件被占用会失败并报错，不会留下半条记录）。
 
 已知取舍：没有实现“回收站超限时删除最旧项腾空间”，批次可能让回收站略微超过上限；
-不满足条件时也不会回退到 `IFileOperation`，只报告原因。
+不满足条件时也不会回退到 `IFileOperation`，只报告原因。仅顶层条目检查链接/云占位符，
+子树内按同卷整体改名处理（与资源管理器移动文件夹一致）。
 
 ## 性能与 CPU
 
@@ -228,11 +229,13 @@ cargo clippy --all-targets -- -D warnings
 | `tests/rm_links.rs` | junction 只删链接、悬空链接、`--one-file-system` |
 | `tests/rm_paths.rs` | Windows / Git Bash / WSL 写法、长路径、行尾点/空格、Unicode、`--` |
 | `tests/rm_guards.rs` | `.` / `..` / `a/.`、卷根、无参数、未知选项 |
+| `tests/rm_recycle.rs` | 真实 `--recycle` 移入回收站并核对 v2 `$I` 记录（`RRM_TEST_RECYCLE=1` 才跑） |
 | `tests/rm_engine.rs` | 大目录、300 个子目录、200 层深路径（带超时防死锁）、被占用文件 |
 | `tests/rm_diff_gitbash.rs` | 与 `C:\Program Files\Git\usr\bin\rm.exe` 同树同命令对比退出码、剩余文件、错误类别 |
 
 找不到 Git 的 `rm` 时，差分那组自动跳过。卷根护栏的真实删除测试默认跳过，
-需要时用 `RRM_TEST_ROOT=1` 打开。
+需要时用 `RRM_TEST_ROOT=1` 打开；真实回收站测试默认跳过，需要时用
+`RRM_TEST_RECYCLE=1 cargo test --test rm_recycle` 打开（会往当前用户回收站真放一个文件）。
 
 ## 许可
 

@@ -175,7 +175,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T3.6 长选项严格解析 + 前缀缩写 + `=all`（F-13） | 3 | P2 | T0.1 | `[ ]` | 2h | | | | | |
 | T3.7 `//server/share` 支持、拒绝 `\\.\`（F-14） | 3 | P2 | T0.1 | `[ ]` | 1h | | | | | |
 | T3.8 WSL 映射显式化/歧义消除（S-5） | 3 | P1 | T0.1 | `[x]` | 2h | 0.3h | | 2026-12-15 | fix(paths): WSL 前缀缓存与发行版名校验，Git Bash 下不探测 WSL（S-5） | 单测覆盖 |
-| T3.9 回收站完善与测试（R-1..R-8/E-3） | 3 | P0 | T0.1 | `[ ]` | 1d | | | | | |
+| T3.9 回收站完善与测试（R-1..R-8/E-3） | 3 | P0 | T0.1 | `[x]` | 1d | 0.8h | | 2026-12-15 | fix(recycle): 放置重试/错误区分、抽查 64 条、单测与门控集成测试（R-1..R-8/E-3） | 单测 51 + 门控用例 |
 | T3.10 测试补齐 + CI + 基准冒烟（E-3..E-8） | 3 | P1 | 各对应任务 | `[ ]` | 1d | | | | | |
 
 ### 3.2 里程碑门禁
@@ -1018,7 +1018,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **进度记录**：2026-12-15 完成。`wsl_bases()` 改为 `OnceLock` 缓存 `&'static [String]`；新增 `valid_wsl_distro`（非空、非 `.`/`..`、不含 `\ / :`），`RRM_WSL_DISTRO` 非法时忽略并告警（用 `prog()`），默认发行版名也经校验；新增 `should_probe_wsl(msystem, explicit_distro)`：`MSYSTEM` 存在且没有合法显式 `RRM_WSL_DISTRO` 时，裸 POSIX 路径直接报错并提示 `/c/...` 或 `cygpath -w`，cmd/PowerShell 下保持探测默认 WSL 发行版；显式指定合法发行版时 Git Bash 下也按 WSL 映射。未实现可选 `--wsl` 强制开关（现有 `RRM_WSL_DISTRO` 已覆盖该需求）。README 路径节同步说明。
   - 新增单测：`wsl_distro_validation_and_msystem_gate`（发行版名校验 + MSYSTEM/显式发行版判定）。`cargo test --bin rrm` 47 passed，clippy 干净。
 
-### T3.9 回收站完善与测试（R-1..R-8 / E-3） `[ ]`
+### T3.9 回收站完善与测试（R-1..R-8 / E-3） `[x]`
 
 - **优先级/预计/依赖**：P0 / 1d / T0.1 ｜ **对应报告**：§2.3
 - **改动**：
@@ -1029,7 +1029,9 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   5. 目录内云占位符：`tree_size` 遇到 CLOUD tag 文件返回特殊错误 → `recycle` 拒绝并提示（或文档说明不处理）。
   6. 门控集成测试：`RRM_TEST_RECYCLE=1` 时在 C: 临时文件上 `--recycle -v`，断言退出 0、文件消失、`$I` 记录含该路径（用 `win::user_sid()` 拼 `$Recycle.Bin\<SID>` 找 `$I`）；默认跳过避免污染回收站。
 - **验收标准**：回收站单测全绿；`-d --recycle 非空` 拒绝；通知父目录用 `SHCNE_UPDATEDIR`（T1.9 已改）；门控测试在手动开启时通过。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`place()` 改为 `Result<PathBuf, String>` 并外层最多 8 次重试（`create_new` 遇 `AlreadyExists` 换名重试；“回收站里 $I 名字连续撞名”与“改名到回收站失败（文件可能正被占用）: {error}”区分）；`recycle()` 用 `?` 透传。`PROBE_RECORDS` 8→64；README 同步（NTFS 限定加“ReFS/Dev Drive 尚未验证”，抽查 64 条，顶层链接/云占位符检查、子树按整体改名的已知取舍，测试说明补 `RRM_TEST_RECYCLE`）。
+  - 新增 `recycle.rs` 单测：`encode_layout_matches_version2_record`、`extension_matches_windows_rules`、`free_names_are_unique_paired_and_keep_the_extension`（100 次唯一/同 tag/扩展名保留/已生成名避让）、`layout_ok_checks_the_record_version`（v2/v1/不足 8 字节）；新增 `tests/rm_recycle.rs` 门控真实回收站测试（默认跳过，本机未开启 `RRM_TEST_RECYCLE` 以免污染用户回收站；用例已编译通过）。ReFS 与目录内云占位符无本机卷可实测：保持 NTFS 门控，README 记录已知取舍。
+  - `cargo test --bin rrm --test rm_recycle` 51 + 1 全过，clippy 干净。
 
 ### T3.10 测试补齐 + CI + 基准冒烟（E-3..E-8） `[ ]`
 
