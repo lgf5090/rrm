@@ -38,8 +38,16 @@ const DELETE: u32 = 0x0001_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 /// Win32 的 `FILE_FLAG_OPEN_REPARSE_POINT` 与 NT 的 `FILE_OPEN_REPARSE_POINT` 是同一个位。
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-/// `NtSetInformationFile` 的信息类：`FILE_DISPOSITION_INFORMATION`。
+/// `NtSetInformationFile` 的信息类：`FILE_DISPOSITION_INFORMATION`（传统语义，单字节 BOOLEAN）。
 const FILE_DISPOSITION_INFORMATION: u32 = 13;
+/// `FileDispositionInformationEx`（POSIX 语义 + 忽略只读）。
+const FILE_DISPOSITION_INFORMATION_EX: u32 = 64;
+const FILE_DISPOSITION_DELETE: u32 = 0x0000_0001;
+const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x0000_0002;
+const FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0010;
+const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
+const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
 const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
 const VOLUME_NAME_NONE: u32 = 4;
 const OPEN_EXISTING: u32 = 3;
@@ -561,24 +569,61 @@ impl Dir {
         if opened < 0 {
             return Err(nt_error(opened));
         }
+        let marked = mark_delete(handle, &mut status);
+        // SAFETY: handle 由本函数打开，只关闭一次。
+        unsafe { CloseHandle(handle) };
+        marked
+    }
+}
+
+#[repr(C)]
+struct DispositionEx {
+    flags: u32,
+}
+
+/// 给打开的句柄设置删除标记：优先 `FileDispositionInformationEx`（POSIX 语义：名字立即消失，
+/// 不会因别人还以 `FILE_SHARE_DELETE` 打开着而拖住父目录；并忽略只读属性，省掉清属性回退）。
+/// 不支持 Ex 的老系统 / FAT / exFAT 退回 class 13 传统语义。
+fn mark_delete(handle: isize, status: &mut IoStatusBlock) -> io::Result<()> {
+    let mut ex = DispositionEx {
+        flags: FILE_DISPOSITION_DELETE
+            | FILE_DISPOSITION_POSIX_SEMANTICS
+            | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: handle 刚打开且有效；status 是合法出参；ex 在调用期间存活，长度就是结构大小。
+    let marked = unsafe {
+        NtSetInformationFile(
+            handle,
+            status,
+            (&mut ex as *mut DispositionEx).cast(),
+            std::mem::size_of::<DispositionEx>() as u32,
+            FILE_DISPOSITION_INFORMATION_EX,
+        )
+    };
+    if marked >= 0 {
+        return Ok(());
+    }
+    if matches!(
+        marked as u32,
+        STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED
+    ) {
         let mut delete = 1u8;
-        // SAFETY: handle 刚打开且有效；缓冲区是一个 BOOLEAN，长度 1（结构本身只有 1 字节）。
-        let marked = unsafe {
+        // SAFETY: handle 有效；缓冲区是一个 BOOLEAN，长度 1。
+        let legacy = unsafe {
             NtSetInformationFile(
                 handle,
-                &mut status,
+                status,
                 (&mut delete as *mut u8).cast(),
                 1,
                 FILE_DISPOSITION_INFORMATION,
             )
         };
-        // SAFETY: handle 由本函数打开，只关闭一次。
-        unsafe { CloseHandle(handle) };
-        if marked < 0 {
-            return Err(nt_error(marked));
+        if legacy >= 0 {
+            return Ok(());
         }
-        Ok(())
+        return Err(nt_error(legacy));
     }
+    Err(nt_error(marked))
 }
 
 impl Drop for Dir {

@@ -160,7 +160,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T2.1 脚本 `-r` 走并行 + 顺序路径开销（P-3） | 2 | P0 | T0.2, T1.7 | `[x]` | 3h | 0.6h | | 2026-12-15 | perf(main): 脚本 -r 走并行引擎，缓存 base 并缓冲 -v 输出（P-3） | 2.29×（6455→2820 ms） |
 | T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
 | T2.3 锁热点与惊群（P-5） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
-| T2.4 删除语义 Ex：POSIX + IGNORE_READONLY（P-2/F-10） | 2 | P0 | T0.2 | `[ ]` | 3h | | | | | 2.43× |
+| T2.4 删除语义 Ex：POSIX + IGNORE_READONLY（P-2/F-10） | 2 | P0 | T0.2 | `[x]` | 3h | 0.5h | | 2026-12-15 | perf(win): 删除改用 FileDispositionInformationEx（POSIX + 忽略只读）（P-2/F-10） | 只读 4037→1386 ms（2.9×） |
 | T2.5 文件名 `Box<[u16]>`（P-6） | 2 | P1 | T0.2 | `[ ]` | 3h | | | | | |
 | T2.6 监控线程 Condvar + 懒 spawn（P-8） | 2 | P1 | T0.2 | `[ ]` | 1.5h | | | | | |
 | T2.7 单句柄目录引擎（P-1 + S-2 根治 + F-4 基础） | 2 | P0 | T2.2, T2.4, T2.5, T0.2 | `[ ]` | 3–5d | | | | | 最大改动 |
@@ -633,7 +633,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **验收标准**：4,000 文件 `-rf` ≤ 3.08 s（同机 3 次中位）；现有测试全过。
 - **进度记录**：待办。
 
-### T2.4 删除语义升级：`FileDispositionInformationEx`（P-2 / F-10） `[ ]`
+### T2.4 删除语义升级：`FileDispositionInformationEx`（P-2 / F-10） `[x]`
 
 - **优先级/预计/依赖**：P0 / 3h / T0.2 ｜ **对应报告**：P-2、F-10
 - **涉及位置**：`src/win.rs:423-473`（`Dir::remove_file`）、`win.rs:41-43`（常量区）、`src/purge.rs:111-126`
@@ -693,7 +693,9 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
       drop(handle);
   }
   ```
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`win.rs` 新增 `DispositionEx` + `mark_delete`：优先 `NtSetInformationFile(FILE_DISPOSITION_INFORMATION_EX=64, DELETE|POSIX_SEMANTICS|IGNORE_READONLY_ATTRIBUTE)`，遇 `STATUS_INVALID_INFO_CLASS/INVALID_PARAMETER/NOT_SUPPORTED` 退回 class 13 单字节；`Dir::remove_file` 改用 `mark_delete`。新增 `a_file_open_with_share_delete_does_not_block_recursive_remove`。
+  - 基准（`bench-results/20261215-122030.json`，quick 3 次中位，vs `20261215-121345`）：**`ro-all -rf` 4037 → 1386 ms（−65.7%，2.9×）**，与普通负载（1381 ms）持平；其余项噪声内（many -rf −1.2%、flat −6.1%）。
+  - `cargo test` 115 passed，clippy 干净。
 
 ### T2.5 文件名 `Box<[u16]>`（P-6） `[ ]`
 

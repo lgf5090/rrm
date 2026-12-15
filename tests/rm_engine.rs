@@ -102,3 +102,19 @@ fn a_tree_that_cannot_be_emptied_reports_and_keeps_going() {
     assert!(out.stderr_has("locked.txt"), "{}", out.stderr);
     assert!(!sb.exists("d/free.txt"), "其余文件应当删掉");
 }
+
+#[test]
+fn a_file_open_with_share_delete_does_not_block_recursive_remove() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let sb = Sandbox::new("engine-share-delete");
+    let f = sb.file("d/a.txt", "x");
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2 | 0x4) // READ | WRITE | DELETE
+        .open(&f)
+        .unwrap();
+    let out = run_with_timeout(&["-rf", sb.path("d").to_string_lossy().as_ref()], 60);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d"));
+    drop(handle);
+}
