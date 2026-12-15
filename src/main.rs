@@ -260,6 +260,7 @@ fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options) -> u8 {
             threads: options.threads,
             one_file_system: options.one_file_system,
             quiet: options.quiet,
+            nice: options.nice,
         };
         let report = purge::remove_tree(path, &plan);
         for (failed, error) in &report.failed {

@@ -61,6 +61,8 @@ pub struct Plan {
     pub one_file_system: bool,
     /// 不打印进度行。
     pub quiet: bool,
+    /// 让出 CPU/IO 优先级（THREAD_MODE_BACKGROUND_BEGIN），默认关闭。
+    pub nice: bool,
 }
 
 #[derive(Default)]
@@ -273,13 +275,13 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
         most: plan.threads.clamp(1, 32),
     };
 
-    let caller = win::Background::begin();
+    let caller = plan.nice.then(win::Background::begin);
     let sharing = walk.work(Who::Alone);
     if sharing {
         std::thread::scope(|scope| {
             for _ in 1..walk.most {
                 scope.spawn(|| {
-                    let _helper = win::Background::begin();
+                    let _helper = plan.nice.then(win::Background::begin);
                     walk.work(Who::Helper)
                 });
             }

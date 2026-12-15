@@ -29,6 +29,7 @@ rrm 扩展:
                         （一次改名 + 一条 $I 记录，不逐个打开文件）
   -j, --threads=N       递归删除的线程上限（1–32，默认 4，自适应会在此基础上降低）
   -q, --quiet           不显示进度行（默认只在终端显示）
+      --nice            让出 CPU/IO 优先级（后台模式）；默认不启用
 
 路径写法（三种都支持）:
   Windows   C:\\dir\\x   C:/dir/x   \\\\server\\share\\x   \\\\?\\C:\\x
@@ -62,6 +63,7 @@ pub struct Options {
     pub recycle: bool,
     pub threads: usize,
     pub quiet: bool,
+    pub nice: bool,
 }
 
 impl Default for Options {
@@ -77,6 +79,7 @@ impl Default for Options {
             recycle: false,
             threads: default_threads(),
             quiet: false,
+            nice: false,
         }
     }
 }
@@ -129,6 +132,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
                 "preserve-root" => options.preserve_root = true,
                 "recycle" => options.recycle = true,
                 "quiet" => options.quiet = true,
+                "nice" => options.nice = true,
                 "interactive" => {
                     options.interactive = match value {
                         None => Interactive::Always,
@@ -287,6 +291,12 @@ mod tests {
         assert!(parse_args(&["-j", "33", "x"]).is_err());
         assert!(parse_args(&["--threads=64", "x"]).is_err());
         assert!(parse_args(&["-j"]).is_err());
+    }
+
+    #[test]
+    fn nice_is_off_by_default_and_can_be_enabled() {
+        assert!(!options(&["x"]).nice);
+        assert!(options(&["--nice", "x"]).nice);
     }
 
     #[test]
