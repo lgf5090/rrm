@@ -1070,6 +1070,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   - 新增 `.github/workflows/ci.yml`（checkout + stable toolchain clippy/rustfmt：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`cargo test --release`）。可选 `GIT_HASH` 版本注入未做。
   - 本地全量执行：`cargo fmt --check` 通过（全仓 `cargo fmt`）；`cargo clippy --all-targets -- -D warnings` 干净；`cargo test` 152 用例全过（51 unit + 27+23+8+12+11+6+13 集成 + 1 门控回收站跳过返回）；`cargo test --release` 152 全过；`scripts/probe.py --check` 全部 OK（含 `--force=yes`、`-i` 空文件、`-rv build/`、导入表白名单）。
   - 基准冒烟归档：`bench-results/20261215-140354.json`（`--quick` 2 次中位，vs `132903` 本轮机器整体偏慢：`many -rf` 3616 ms +17.7%、`-j 8` +5.6%、`ro-all` 1959 ms +12.5%、`-rv` +41.7%；所有测试同轮均未退化，属环境负载漂移，已如实归档）。
+  - 2026-12-16 追加排查：`median_ms` 只计 `subprocess.run` 墙钟，不含 Python 造语料，脚本慢的是串行 `make_tree`（4,000 文件约 15–25 s；quick 2 次共造 ~56k 文件）；改 `ThreadPoolExecutor`（`--workers`，默认 `min(8, cpu)`）后实测 17.5 s→6.3 s（2.8×），`--quick --trials 1` 全脚本 80.9 s（含 8 次 rrm ~37 s），单次冒烟归档 `bench-results/20261215-160618.json`（本机 LoadPercentage 72% 期间取数，绝对毫秒仅作冒烟）。脚本之外直接计时得到 default 3.26–3.75 s / -j1 7.3–8.5 s、rrm CPU 4.3–4.75 s / 4.9–5.6 s，与脚本读数一致，证明偏高来自主机 CPU 竞争而非脚本计时误差。见决策 D-8。
 
 ---
 
@@ -1099,6 +1100,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | D-5 | 2026-12-15 | WSL 裸 POSIX 路径：Git Bash（`MSYSTEM`）下报错提示，不再自动探测 | 避免误删 WSL 内同名路径；cmd/PowerShell 下保留自动映射 |
 | D-6 | 2026-12-15 | 优先做 P-1 之外的 T2.2/T2.4/T2.5，再合并做 T2.7 | 降低大改风险，每步可独立验收 |
 | D-7 | 2026-12-15 | `--rec` 作为 `--recursive` 的兼容别名；`--re` 仍报歧义 | 扩展选项 `--recycle` 与 `--recursive` 共享 `rec` 前缀，纯前缀规则无法满足计划里 `--rec` 可用的验收 |
+| D-8 | 2026-12-16 | `bench.py` 语料创建改线程池并行（默认 `min(8, cpu)`，`--workers` 可调） | 计时本来就只包 `subprocess.run`，但脚本总耗时的绝大部分是串行 Python 建 56k 文件；并行后单棵 4,000 文件树 17.5 s→6.3 s（2.8×），rrm 侧 `median_ms` 采集方式不变 |
 
 ---
 

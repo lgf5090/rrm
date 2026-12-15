@@ -13,6 +13,7 @@ import statistics
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RRM = os.path.join(ROOT, "target", "release", "rrm.exe")
@@ -44,16 +45,30 @@ def force_rm(path):
         pass
 
 
+WORKERS = min(8, os.cpu_count() or 4)
+
+
+def write_one(job):
+    dp, f, readonly = job
+    fp = os.path.join(dp, "f%05d.txt" % f)
+    with open(fp, "wb") as fh:
+        fh.write(b"x")
+    if readonly:
+        os.chmod(fp, 0o444)
+
+
 def make_tree(base, dirs, per, readonly=False):
+    # 逐文件 Python 创建在开启实时扫描的机器上约 4 ms/个；并行创建只影响
+    # 不计时的语料准备阶段（rrm 计时仍只包 subprocess.run），可把整个脚本耗时降 2~3 倍。
+    paths = []
     for d in range(dirs):
         dp = os.path.join(base, "d%03d" % d)
         os.makedirs(dp, exist_ok=True)
-        for f in range(per):
-            fp = os.path.join(dp, "f%05d.txt" % f)
-            with open(fp, "wb") as fh:
-                fh.write(b"x")
-            if readonly:
-                os.chmod(fp, 0o444)
+        paths.append(dp)
+    jobs = ((paths[d], f, readonly) for d in range(dirs) for f in range(per))
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        for _ in pool.map(write_one, jobs):
+            pass
 
 
 def make_deep(base, depth):
@@ -90,11 +105,14 @@ def bench(name, setup, args_fn, trials):
 
 
 def main():
+    global WORKERS
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="4,000 文件快速冒烟")
     ap.add_argument("--trials", type=int, default=2)
+    ap.add_argument("--workers", type=int, default=WORKERS, help="语料并行创建线程数")
     ap.add_argument("--baseline", help="对比的旧 JSON 文件")
     args = ap.parse_args()
+    WORKERS = max(1, args.workers)
     if not os.path.exists(RRM):
         sys.exit("missing %s; run cargo build --release first" % RRM)
     dirs, per = (20, 200) if args.quick else (100, 200)
