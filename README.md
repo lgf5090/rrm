@@ -3,7 +3,8 @@
 `rm` 相容的 Windows 删除工具：命令行语义对齐 Git Bash 里的 GNU `rm`，删除引擎移植自
 [Arke](https://github.com/Koimsurai/Arke)（AGPL-3.0-only），另外提供“移入回收站”的快路径。
 
-单文件、无第三方依赖、离线可编译。当前版本 330 KB。
+单文件、无第三方依赖、离线可编译；`.cargo/config.toml` 启用 `+crt-static` 静态链接 C 运行时，
+不依赖 VC++ 运行库（`VCRUNTIME140.dll`）。当前版本约 430 KB。
 
 ## 为什么快
 

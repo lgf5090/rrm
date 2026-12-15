@@ -1,6 +1,6 @@
 //! Windows 层：本工具用到的 Win32 调用与最小封装。
 //!
-//! 没有任何第三方依赖：只声明需要的那十几个函数，直接链接 kernel32 / advapi32 / shell32。
+//! 没有任何第三方依赖：只声明需要的函数，静态链接 kernel32 / ntdll，advapi32 / shell32 按需加载。
 //! 目录枚举用 `FindFirstFileExW`（basic info + large fetch），一次拿到名字、属性和大小，
 //! 与 Arke 的 `RealFs::read_dir` 是同一个思路：删除时不需要再对每个条目 stat。
 
@@ -145,14 +145,6 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> isize;
     fn GetCurrentThread() -> isize;
     fn CloseHandle(handle: isize) -> i32;
-    fn OpenProcessToken(process: isize, access: u32, out: *mut isize) -> i32;
-    fn GetTokenInformation(
-        token: isize,
-        class: u32,
-        info: *mut core::ffi::c_void,
-        len: u32,
-        needed: *mut u32,
-    ) -> i32;
     fn LocalFree(memory: isize) -> isize;
     fn SetThreadPriority(thread: isize, priority: i32) -> i32;
     fn GetFinalPathNameByHandleW(handle: isize, buf: *mut u16, len: u32, flags: u32) -> u32;
@@ -179,9 +171,8 @@ unsafe extern "system" {
         handler: Option<unsafe extern "system" fn(u32) -> i32>,
         add: i32,
     ) -> i32;
-    fn LoadLibraryW(name: *const u16) -> isize;
+    fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
     fn GetProcAddress(module: isize, name: *const u8) -> *const core::ffi::c_void;
-    fn FreeLibrary(module: isize) -> i32;
     fn GetProcessTimes(
         process: isize,
         creation: *mut FileTime,
@@ -213,33 +204,88 @@ unsafe extern "system" {
     fn RtlNtStatusToDosError(status: i32) -> u32;
 }
 
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn ConvertSidToStringSidW(sid: *mut core::ffi::c_void, out: *mut *mut u16) -> i32;
-    fn GetSecurityInfo(
-        handle: isize,
-        object_type: u32,
-        info: u32,
-        owner: *mut *mut core::ffi::c_void,
-        group: *mut *mut core::ffi::c_void,
-        dacl: *mut *mut core::ffi::c_void,
-        sacl: *mut *mut core::ffi::c_void,
-        sd: *mut *mut core::ffi::c_void,
-    ) -> u32;
-    fn RegGetValueW(
-        hive: isize,
-        subkey: *const u16,
-        value: *const u16,
-        flags: u32,
-        kind: *mut u32,
-        data: *mut core::ffi::c_void,
-        len: *mut u32,
-    ) -> i32;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+/// 按需从 System32 加载 DLL 并取符号地址；模块保留到进程结束。
+/// advapi32 / shell32 只在回收站与注册表路径用到，按需加载可避免每次启动都静态加载它们。
+fn load_system_proc(module: &str, symbol: &[u8]) -> usize {
+    let name = wide_str(module);
+    // SAFETY: name 以 0 结尾；LOAD_LIBRARY_SEARCH_SYSTEM32 只搜索 System32。
+    unsafe {
+        let handle = LoadLibraryExW(name.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if handle == 0 {
+            return 0;
+        }
+        GetProcAddress(handle, symbol.as_ptr()) as usize
+    }
 }
 
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn SHChangeNotify(event: i32, flags: u32, item1: *const core::ffi::c_void, item2: *const core::ffi::c_void);
+/// 缓存并返回按需解析的函数指针；解析失败返回 None。
+macro_rules! lazy_proc {
+    ($module:literal, $symbol:literal, $ty:ty) => {{
+        static PROC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let addr = *PROC.get_or_init(|| load_system_proc($module, concat!($symbol, "\0").as_bytes()));
+        if addr == 0 {
+            None
+        } else {
+            // SAFETY: 地址来自系统 DLL 的导出表，签名与 $ty 对应。
+            Some(unsafe { std::mem::transmute::<usize, $ty>(addr) })
+        }
+    }};
+}
+
+type ConvertSidFn = unsafe extern "system" fn(sid: *mut core::ffi::c_void, out: *mut *mut u16) -> i32;
+type GetSecurityInfoFn = unsafe extern "system" fn(
+    handle: isize,
+    object_type: u32,
+    info: u32,
+    owner: *mut *mut core::ffi::c_void,
+    group: *mut *mut core::ffi::c_void,
+    dacl: *mut *mut core::ffi::c_void,
+    sacl: *mut *mut core::ffi::c_void,
+    sd: *mut *mut core::ffi::c_void,
+) -> u32;
+type RegGetValueFn = unsafe extern "system" fn(
+    hive: isize,
+    subkey: *const u16,
+    value: *const u16,
+    flags: u32,
+    kind: *mut u32,
+    data: *mut core::ffi::c_void,
+    len: *mut u32,
+) -> i32;
+type OpenProcessTokenFn = unsafe extern "system" fn(isize, u32, *mut isize) -> i32;
+type GetTokenInformationFn = unsafe extern "system" fn(
+    token: isize,
+    class: u32,
+    info: *mut core::ffi::c_void,
+    len: u32,
+    needed: *mut u32,
+) -> i32;
+type SHChangeNotifyFn = extern "system" fn(i32, u32, *const core::ffi::c_void, *const core::ffi::c_void);
+
+fn open_process_token() -> Option<OpenProcessTokenFn> {
+    lazy_proc!("advapi32.dll", "OpenProcessToken", OpenProcessTokenFn)
+}
+
+fn get_token_information() -> Option<GetTokenInformationFn> {
+    lazy_proc!("advapi32.dll", "GetTokenInformation", GetTokenInformationFn)
+}
+
+fn convert_sid_to_string_sid_w() -> Option<ConvertSidFn> {
+    lazy_proc!("advapi32.dll", "ConvertSidToStringSidW", ConvertSidFn)
+}
+
+fn get_security_info() -> Option<GetSecurityInfoFn> {
+    lazy_proc!("advapi32.dll", "GetSecurityInfo", GetSecurityInfoFn)
+}
+
+fn reg_get_value_w() -> Option<RegGetValueFn> {
+    lazy_proc!("advapi32.dll", "RegGetValueW", RegGetValueFn)
+}
+
+fn sh_change_notify() -> Option<SHChangeNotifyFn> {
+    lazy_proc!("shell32.dll", "SHChangeNotify", SHChangeNotifyFn)
 }
 
 /// 一个目录条目：名字、属性与大小都来自目录列表本身（不对每个条目单独 stat）。
@@ -704,18 +750,20 @@ fn seek_penalty(volume: &str) -> Option<bool> {
 /// 当前用户的 SID 文本（`S-1-5-21-...`）。
 pub fn user_sid() -> Option<String> {
     let mut token: isize = 0;
+    let open_process_token = open_process_token()?;
+    let get_token_information = get_token_information()?;
     // SAFETY: 伪句柄无需关闭；token 是合法出参。
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe { open_process_token(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return None;
     }
     let mut len = 0u32;
     // 第一次只问长度，必定失败，忽略。
     // SAFETY: 空缓冲 + 0 长度只请求所需大小。
-    unsafe { GetTokenInformation(token, TOKEN_USER, ptr::null_mut(), 0, &mut len) };
+    unsafe { get_token_information(token, TOKEN_USER, ptr::null_mut(), 0, &mut len) };
     let mut buffer = vec![0u8; len as usize];
     // SAFETY: buffer 至少 len 字节，按 TOKEN_USER 对齐（8 字节的缓冲由 u8 向量承载，下面按指针读）。
     let ok = unsafe {
-        GetTokenInformation(
+        get_token_information(
             token,
             TOKEN_USER,
             buffer.as_mut_ptr().cast(),
@@ -744,8 +792,9 @@ unsafe fn sid_text(sid: *mut core::ffi::c_void) -> Option<String> {
         return None;
     }
     let mut text: *mut u16 = ptr::null_mut();
+    let convert = convert_sid_to_string_sid_w()?;
     // SAFETY: sid 有效（函数契约）；text 是合法出参。
-    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+    if unsafe { convert(sid, &mut text) } == 0 {
         return None;
     }
     // SAFETY: 成功时 text 指向系统分配的、以 0 结尾的字符串。
@@ -774,9 +823,10 @@ unsafe fn wide_len(text: *const u16) -> usize {
 fn owner_of(file: &fs::File) -> Option<String> {
     let mut owner: *mut core::ffi::c_void = ptr::null_mut();
     let mut descriptor: *mut core::ffi::c_void = ptr::null_mut();
+    let get_security_info = get_security_info()?;
     // SAFETY: 句柄以 READ_CONTROL 打开，且在调用期间存活；两个出参有效。
     let status = unsafe {
-        GetSecurityInfo(
+        get_security_info(
             file.as_raw_handle() as isize,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
@@ -867,9 +917,10 @@ fn dword(hive: isize, key: &str, value: &str) -> Option<u32> {
     let value = wide_str(value);
     let mut data = 0u32;
     let mut len = std::mem::size_of::<u32>() as u32;
+    let reg_get_value = reg_get_value_w()?;
     // SAFETY: 读一个 DWORD 到 data；两个字符串都以 0 结尾。
     let ok = unsafe {
-        RegGetValueW(
+        reg_get_value(
             hive,
             key.as_ptr(),
             value.as_ptr(),
@@ -900,9 +951,10 @@ fn string_value(hive: isize, key: &str, value: &str) -> Option<String> {
     let value = wide_str(value);
     let mut buffer = vec![0u16; 512];
     let mut len = (buffer.len() * 2) as u32;
+    let reg_get_value = reg_get_value_w()?;
     // SAFETY: 两个字符串以 0 结尾；buffer 可写，长度按字节传入。
     let ok = unsafe {
-        RegGetValueW(
+        reg_get_value(
             hive,
             key.as_ptr(),
             value.as_ptr(),
@@ -942,37 +994,33 @@ pub fn now_filetime() -> i64 {
 
 /// 告诉资源管理器 / 桌面：这个条目没了。
 pub fn notify_removed(path: &Path, is_dir: bool) {
+    let Some(notify) = sh_change_notify() else {
+        return;
+    };
     let path = wide(&plain(path));
     let event = if is_dir { SHCNE_RMDIR } else { SHCNE_DELETE };
-    // SAFETY: 路径以 0 结尾，调用期间存活。
-    unsafe { SHChangeNotify(event, SHCNF_PATHW, path.as_ptr().cast(), ptr::null()) };
+    notify(event, SHCNF_PATHW, path.as_ptr().cast(), ptr::null());
 }
 
 /// 告诉资源管理器：这个目录的内容变了（目录本身还在）。
 pub fn notify_updated(path: &Path) {
+    let Some(notify) = sh_change_notify() else {
+        return;
+    };
     let path = wide(&plain(path));
-    // SAFETY: 路径以 0 结尾，调用期间存活。
-    unsafe { SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, path.as_ptr().cast(), ptr::null()) };
+    notify(SHCNE_UPDATEDIR, SHCNF_PATHW, path.as_ptr().cast(), ptr::null());
 }
 
 /// 让桌面的回收站图标按“非空”重画。这个函数只在 shell32 的导出表里（导入库没有），
 /// 所以运行时取地址。
 pub fn update_bin_icon() {
-    let name = wide_str("shell32.dll");
-    // SAFETY: 名字以 0 结尾；库句柄用完即释放。
-    unsafe {
-        let module = LoadLibraryW(name.as_ptr());
-        if module == 0 {
-            return;
-        }
-        let symbol = b"SHUpdateRecycleBinIcon\0";
-        let address = GetProcAddress(module, symbol.as_ptr());
-        if !address.is_null() {
-            let function: extern "system" fn() = std::mem::transmute(address);
-            function();
-        }
-        FreeLibrary(module);
+    let address = load_system_proc("shell32.dll", b"SHUpdateRecycleBinIcon\0");
+    if address == 0 {
+        return;
     }
+    // SAFETY: 符号存在时其签名是 void(void)。
+    let function: extern "system" fn() = unsafe { std::mem::transmute(address) };
+    function();
 }
 
 /// 线程进入 Windows 的后台模式（最低 I/O、低 CPU/内存优先级）：大删除不抢占前台程序。

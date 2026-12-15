@@ -155,7 +155,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T1.8 `-I` 计数用全部操作数（F-6） | 1 | P1 | T0.1 | `[x]` | 0.5h | 0.2h | | 2026-12-15 | fix(cli): -I 按全部操作数计数（F-6） | 3 有效 + 1 不可映射用例 |
 | T1.9 文案/杂项：`--permanent`、`-j` 统一、`SHCNE_UPDATEDIR`、`list` 边界（F-15/R-2/R-5） | 1 | P1 | T0.1 | `[x]` | 1h | 0.5h | | 2026-12-15 | fix: 回收站文案/通知、-j 上限统一 32、list 边界（F-15） | 4 项小修 |
 | T1.10 默认关闭后台 I/O 模式 + `--nice`（P-7） | 1 | P1 | T0.2 | `[x]` | 2h | 0.4h | | 2026-12-15 | perf(purge): 默认不再进入后台 I/O 模式，新增 --nice（P-7） | 基准无退化（噪声内） |
-| T1.11 shell32/advapi32 按需加载 + `crt-static`（P-11） | 1 | P1 | T0.1 | `[ ]` | 3h | | | | | |
+| T1.11 shell32/advapi32 按需加载 + `crt-static`（P-11） | 1 | P1 | T0.1 | `[x]` | 3h | 1h | | 2026-12-15 | perf(win): shell32/advapi32 按需从 System32 加载，启用 crt-static（P-11） | 导入表只剩 4 个 DLL |
 | T1.12 MSRV 1.88 + 补 LICENSE（E-1/E-2） | 1 | P1 | T0.1 | `[ ]` | 0.5h | | | | | |
 | T2.1 脚本 `-r` 走并行 + 顺序路径开销（P-3） | 2 | P0 | T0.2, T1.7 | `[ ]` | 3h | | | | | 2.28× |
 | T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
@@ -481,7 +481,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **新增测试**：`cli` 单测 `--nice` 解析；基准记录开/关对比（可在并行编译负载下各跑一次，写入进度记录）。
 - **进度记录**：2026-12-15 完成。`Options.nice` / `Plan.nice` 默认 false，`remove_tree` 改为 `plan.nice.then(win::Background::begin)`（调用线程与 helper 均按需）；CLI 新增 `--nice`，HELP/README 说明。基准（`bench-results/20261215-094337.json` vs 基线）：`many -rf` 2765 ms（+1.7%，噪声内）、`-j 1` +0.6%、`-j 8` −2.0%；空载机器上开关后台模式无可测差异，但避免了繁忙磁盘上的 I/O 降级风险。`cargo test` 112 passed，clippy 干净。
 
-### T1.11 shell32/advapi32 按需加载 + `crt-static`（P-11） `[ ]`
+### T1.11 shell32/advapi32 按需加载 + `crt-static`（P-11） `[x]`
 
 - **优先级/预计/依赖**：P1 / 3h / T0.1 ｜ **对应报告**：P-11、S-8
 - **涉及位置**：`src/win.rs:117-240`（`#[link]` 声明）、`win.rs:677-693`（`sid_text`）、`709-733`（`owner_of`）、`800-857`（`dword`/`string_value`）、`640-671`（`user_sid`）、`879-904`（`notify_removed`/`update_bin_icon`）
@@ -510,7 +510,10 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **边界与坑**：`crt-static` 会增大体积（预计 +100–300 KB），需确认 `cargo test` 正常；`GetProcAddress` 的符号名必须以 NUL 结尾（`b"SHChangeNotify\0"`）。`OnceLock<usize>` 中 0 表示失败并缓存，避免重复 LoadLibrary。
 - **验收标准**：重新解析导入表，不再出现 `SHELL32.dll`、`ADVAPI32.dll`、`VCRUNTIME140.dll`；`rrm --version` 正常；`--recycle` 路径手工验证通知/回收站图标仍工作（或代码审阅 + 单测）。
 - **新增测试**：无（FFI）；在 `scripts/probe.py` 的导入表检查中加入期望 DLL 白名单断言。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。删除 `#[link(advapi32)]`/`#[link(shell32)]` 声明；新增 `load_system_proc`（`LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` + `GetProcAddress`，模块保留到进程结束）+ `lazy_proc!` 宏 + `OnceLock` 缓存，按需解析 `SHChangeNotify`、`ConvertSidToStringSidW`、`GetSecurityInfo`、`RegGetValueW`、`OpenProcessToken`、`GetTokenInformation`、`SHUpdateRecycleBinIcon`；`.cargo/config.toml` 加 `+crt-static`。
+  - 导入表（release 437,248 字节）：仅 `KERNEL32.dll`、`ntdll.dll`、`api-ms-win-core-synch-l1-2-0.dll`、`bcryptprimitives.dll`；无 SHELL32/ADVAPI32/VCRUNTIME140/UCRT。
+  - 体积 331,776 → 437,248（+105 KB，静态 CRT 代价）；`rrm --version` 20 次均值 41.8 → 32.1 ms（含环境进程创建开销，趋势向好）。
+  - `cargo test` 112 passed，clippy 干净；`scripts/probe.py` 导入表检查 OK。
 
 ### T1.12 MSRV 1.88 + 补 LICENSE（E-1 / E-2） `[ ]`
 
