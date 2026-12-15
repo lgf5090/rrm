@@ -253,8 +253,10 @@ fn remove_operand(
 
 /// 递归删除一棵树：能确定不需要询问时走并行引擎，否则顺序遍历以便逐项询问/输出。
 fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options) -> u8 {
-    let fast =
-        options.force && !options.verbose && options.interactive == Interactive::Never;
+    // 脚本（stdin 不是终端）里即使没加 -f，只读项也不会触发询问；没有 -i/-v 就能走并行引擎。
+    let needs_prompt = options.interactive == Interactive::Always
+        || (!options.force && stdin_is_terminal());
+    let fast = !needs_prompt && !options.verbose;
     if fast {
         let plan = purge::Plan {
             threads: options.threads,
@@ -279,8 +281,10 @@ fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options) -> u8 {
         map,
         options,
         failed: false,
+        out: io::BufWriter::new(io::stdout().lock()),
     };
     let cancelled = purge::remove_tree_seq(path, options.one_file_system, &mut reporter);
+    let _ = reporter.out.flush();
     if cancelled {
         130
     } else {
@@ -316,6 +320,8 @@ struct Reporter<'a> {
     map: &'a Mapped,
     options: &'a Options,
     failed: bool,
+    /// `-v` 可能输出很多行：攒着批量写，别每行一次系统调用。
+    out: io::BufWriter<io::StdoutLock<'static>>,
 }
 
 impl Sink for Reporter<'_> {
@@ -328,12 +334,17 @@ impl Sink for Reporter<'_> {
     }
 
     fn allow(&mut self, kind: ItemKind, path: &Path, attrs: u32) -> bool {
+        let needs_prompt = self.options.interactive == Interactive::Always
+            || (!self.options.force && attrs & win::ATTR_READONLY != 0 && stdin_is_terminal());
+        if !needs_prompt {
+            return true;
+        }
         allow(self.map, kind, &win::plain(path), attrs, self.options)
     }
 
     fn removed(&mut self, kind: ItemKind, path: &Path) {
         if self.options.verbose {
-            print_removed(self.map, kind, &win::plain(path));
+            write_removed(&mut self.out, self.map, kind, &win::plain(path));
         }
     }
 
@@ -369,12 +380,16 @@ fn stdin_is_terminal() -> bool {
     *TTY.get_or_init(|| std::io::stdin().is_terminal())
 }
 
-fn print_removed(map: &Mapped, kind: ItemKind, path: &Path) {
-    if kind == ItemKind::Dir {
-        println!("removed directory '{}'", map.show(path));
+fn write_removed<W: io::Write>(out: &mut W, map: &Mapped, kind: ItemKind, path: &Path) {
+    let _ = if kind == ItemKind::Dir {
+        writeln!(out, "removed directory '{}'", map.show(path))
     } else {
-        println!("removed '{}'", map.show(path));
-    }
+        writeln!(out, "removed '{}'", map.show(path))
+    };
+}
+
+fn print_removed(map: &Mapped, kind: ItemKind, path: &Path) {
+    write_removed(&mut io::stdout().lock(), map, kind, path);
 }
 
 fn report(map: &Mapped, path: &Path, error: &io::Error) {

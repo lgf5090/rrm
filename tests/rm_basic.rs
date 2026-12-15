@@ -280,3 +280,17 @@ fn help_and_version_go_to_stdout() {
     assert_eq!(out.status, 0);
     assert!(out.stdout.starts_with("rrm "), "{}", out.stdout);
 }
+
+#[test]
+fn scripted_recursive_delete_handles_read_only_entries_without_a_terminal() {
+    let sb = Sandbox::new("read-only-script-r");
+    let file = sb.file("d/frozen.txt", "x");
+    sb.read_only(&file);
+    let sub = sb.dir("d/sub");
+    sb.file("d/sub/deep.txt", "y");
+    sb.read_only(&sub);
+
+    let out = run(&["-r", sb.path("d").to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d"));
+}

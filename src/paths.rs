@@ -36,6 +36,8 @@ pub struct Mapped {
     pub flavor: Flavor,
     /// 用户原样写的操作数，报错与 `-v` 都以它为前缀。
     pub original: String,
+    /// `path` 的绝对形式，构造时算一次：`show()` 不再每行重新 `absolute()`。
+    base: PathBuf,
 }
 
 impl Mapped {
@@ -80,8 +82,8 @@ impl Mapped {
     }
 
     /// 操作数解析后的绝对形式（用于判断子项归属）。
-    fn base(&self) -> PathBuf {
-        std::path::absolute(&self.path).unwrap_or_else(|_| self.path.clone())
+    pub fn base(&self) -> &Path {
+        &self.base
     }
 }
 
@@ -96,6 +98,16 @@ fn to_msys(text: &str) -> String {
         return format!("/{drive}{rest}");
     }
     text.replace('\\', "/")
+}
+
+fn mapped_from(path: PathBuf, flavor: Flavor, original: &str) -> Mapped {
+    let base = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+    Mapped {
+        path,
+        flavor,
+        original: original.to_owned(),
+        base,
+    }
 }
 
 /// 把命令行上的一个操作数映射成 Win32 路径。
@@ -114,49 +126,33 @@ pub fn map(operand: &str) -> Result<Mapped, String> {
         } else {
             Flavor::Unc
         };
-        return Ok(Mapped {
-            path: PathBuf::from(text),
-            flavor,
-            original: text.to_owned(),
-        });
+        return Ok(mapped_from(PathBuf::from(text), flavor, text));
     }
     // 盘符绝对路径：C:\ 或 C:/
     if is_drive(text) {
-        return Ok(Mapped {
-            path: PathBuf::from(text.replace('/', "\\")),
-            flavor: Flavor::Windows,
-            original: text.to_owned(),
-        });
+        return Ok(mapped_from(
+            PathBuf::from(text.replace('/', "\\")),
+            Flavor::Windows,
+            text,
+        ));
     }
     // Cygwin 的 /cygdrive/c/...
     if let Some(rest) = strip_prefix_ignore_case(text, "/cygdrive/")
         && let Some(mapped) = from_slash_drive(rest)
     {
-        return Ok(Mapped {
-            path: mapped,
-            flavor: Flavor::Msys,
-            original: text.to_owned(),
-        });
+        return Ok(mapped_from(mapped, Flavor::Msys, text));
     }
     // WSL 挂载点 /mnt/c/...
     if let Some(rest) = text.strip_prefix("/mnt/")
         && let Some(mapped) = from_slash_drive(rest)
     {
-        return Ok(Mapped {
-            path: mapped,
-            flavor: Flavor::WslMount,
-            original: text.to_owned(),
-        });
+        return Ok(mapped_from(mapped, Flavor::WslMount, text));
     }
     // Git Bash 盘符 /c/...
     if let Some(rest) = text.strip_prefix('/')
         && let Some(mapped) = from_slash_drive(rest)
     {
-        return Ok(Mapped {
-            path: mapped,
-            flavor: Flavor::Msys,
-            original: text.to_owned(),
-        });
+        return Ok(mapped_from(mapped, Flavor::Msys, text));
     }
     // 其余绝对 POSIX 路径：只有 WSL 里真的存在才认。
     if text.starts_with('/') {
@@ -174,22 +170,14 @@ pub fn map(operand: &str) -> Result<Mapped, String> {
                 relative.replace('/', "\\")
             ));
             if candidate.exists() {
-                return Ok(Mapped {
-                    path: candidate,
-                    flavor: Flavor::WslDistro,
-                    original: text.to_owned(),
-                });
+                return Ok(mapped_from(candidate, Flavor::WslDistro, text));
             }
         }
         return fail(
             "无法映射到 Windows 路径（Git Bash 请写成 /c/...，WSL 请写成 /mnt/c/... 或 \\\\wsl.localhost\\<发行版>\\...）",
         );
     }
-    Ok(Mapped {
-        path: PathBuf::from(text),
-        flavor: Flavor::Windows,
-        original: text.to_owned(),
-    })
+    Ok(mapped_from(PathBuf::from(text), Flavor::Windows, text))
 }
 
 fn is_drive(text: &str) -> bool {

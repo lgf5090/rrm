@@ -607,6 +607,8 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                 // 只读目录要先清掉只读属性再删（与并行引擎的 done() 一致）。
                 match delete_dir(&frame.path) {
                     Ok(()) => sink.removed(ItemKind::Dir, &frame.path),
+                    // 树内条目在遍历期间消失（例如链接目标/并发删除）：与并行引擎一致，静默忽略。
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => sink.failed(&frame.path, &e),
                 }
             }
@@ -661,6 +663,7 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
                 });
                 match result {
                     Ok(()) => sink.removed(ItemKind::File, &path),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => sink.failed(&path, &e),
                 }
             }

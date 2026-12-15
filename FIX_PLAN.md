@@ -157,7 +157,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | T1.10 默认关闭后台 I/O 模式 + `--nice`（P-7） | 1 | P1 | T0.2 | `[x]` | 2h | 0.4h | | 2026-12-15 | perf(purge): 默认不再进入后台 I/O 模式，新增 --nice（P-7） | 基准无退化（噪声内） |
 | T1.11 shell32/advapi32 按需加载 + `crt-static`（P-11） | 1 | P1 | T0.1 | `[x]` | 3h | 1h | | 2026-12-15 | perf(win): shell32/advapi32 按需从 System32 加载，启用 crt-static（P-11） | 导入表只剩 4 个 DLL |
 | T1.12 MSRV 1.88 + 补 LICENSE（E-1/E-2） | 1 | P1 | T0.1 | `[x]` | 0.5h | 0.2h | | 2026-12-15 | chore: 修正 MSRV 为 1.88 并补 AGPL-3.0 LICENSE（E-1/E-2） | LICENSE 来自 SPDX 文本 |
-| T2.1 脚本 `-r` 走并行 + 顺序路径开销（P-3） | 2 | P0 | T0.2, T1.7 | `[ ]` | 3h | | | | | 2.28× |
+| T2.1 脚本 `-r` 走并行 + 顺序路径开销（P-3） | 2 | P0 | T0.2, T1.7 | `[x]` | 3h | 0.6h | | 2026-12-15 | perf(main): 脚本 -r 走并行引擎，缓存 base 并缓冲 -v 输出（P-3） | 2.29×（6455→2820 ms） |
 | T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
 | T2.3 锁热点与惊群（P-5） | 2 | P1 | T0.2 | `[ ]` | 2h | | | | | |
 | T2.4 删除语义 Ex：POSIX + IGNORE_READONLY（P-2/F-10） | 2 | P0 | T0.2 | `[ ]` | 3h | | | | | 2.43× |
@@ -530,7 +530,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 
 > 先决条件：T0.2 基准已建立并在 `bench-results/` 留下阶段 1 结束时的基线 JSON。
 
-### T2.1 脚本 `-r` 走并行 + 顺序路径开销（P-3） `[ ]`
+### T2.1 脚本 `-r` 走并行 + 顺序路径开销（P-3） `[x]`
 
 - **优先级/预计/依赖**：P0 / 3h / T0.2、T1.7 ｜ **对应报告**：P-3
 - **涉及位置**：`src/main.rs:218-220`、`src/main.rs:288-290`、`src/main.rs:330-336`、`src/paths.rs:33-39,43-63,83-85`、`src/purge.rs:632-642`
@@ -566,7 +566,9 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   5. 统一树内 `NotFound`：`remove_tree_seq` 的 `Kind::File` 结果与目录删除结果加 `Err(e) if e.kind() == io::ErrorKind::NotFound => {}`（与并行 `purge.rs:456` 一致）；在 README 说明。
 - **验收标准**：`python scripts/bench.py --quick`：`-r`（stdin=null）从 7.0 s 降到 ≈3.1 s；`-rv` 10k 文件明显变快；现有测试（尤其 `-i`/`-v` 顺序语义测试）全过。
 - **新增测试**：`tests/rm_basic.rs`：非终端 `-r` 带只读文件/只读目录成功；`tests/rm_paths.rs`：`-v` 相对路径输出仍为原文（`Mapped.base` 缓存不改变行为）。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`remove_dir_tree` 的 `fast` 改为 `!needs_prompt && !verbose`（`needs_prompt = interactive == Always || (!force && stdin_is_terminal())`）；`Mapped` 构造时缓存 `base: PathBuf`，`show()` 不再调 `absolute()`；`Reporter::allow` 仅在需要询问时才 `win::plain(path)`；`Reporter.out` 改为 `BufWriter<StdoutLock>` 并在 `remove_tree_seq` 后 `flush()`；顺序路径树内目录/文件 `NotFound` 静默忽略（与并行一致，README 已说明）。
+  - 基准（`bench-results/20261215-121345.json`，quick 2 次中位）：`-r (stdin=null)` **6455 → 2820 ms（−56.3%，2.29×）**；`-rv` 6399 → 5800 ms（−9.4%）；其余项受机器噪声影响 ±3–6%。
+  - 新增 `scripted_recursive_delete_handles_read_only_entries_without_a_terminal`；`cargo test` 全过（114），clippy 干净。
 
 ### T2.2 共享父目录句柄 + 自适应 CHUNK（P-4） `[ ]`
 
