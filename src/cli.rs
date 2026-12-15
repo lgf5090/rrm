@@ -17,7 +17,8 @@ pub const HELP: &str = "\
       --one-file-system 递归时跳过挂载到其他卷的目录挂载点（同卷链接只删链接本身）
       --no-preserve-root
                         不特殊对待卷根
-      --preserve-root   不删除卷根（默认）
+      --preserve-root[=all]
+                        不删除卷根（默认）；=all 时也拒绝挂载点目录
   -d, --dir             删除空目录
   -r, -R, --recursive   递归删除目录及其内容
   -v, --verbose         说明正在做什么
@@ -52,13 +53,23 @@ pub enum Interactive {
     Always,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PreserveRoot {
+    /// `--no-preserve-root`
+    None,
+    /// 默认：只拒绝卷根
+    Root,
+    /// `--preserve-root=all`：额外拒绝挂载点目录
+    All,
+}
+
 pub struct Options {
     pub force: bool,
     pub recursive: bool,
     pub dir: bool,
     pub verbose: bool,
     pub one_file_system: bool,
-    pub preserve_root: bool,
+    pub preserve_root: PreserveRoot,
     pub interactive: Interactive,
     pub recycle: bool,
     pub threads: usize,
@@ -74,7 +85,7 @@ impl Default for Options {
             dir: false,
             verbose: false,
             one_file_system: false,
-            preserve_root: true,
+            preserve_root: PreserveRoot::Root,
             interactive: Interactive::Never,
             recycle: false,
             threads: default_threads(),
@@ -113,26 +124,77 @@ pub fn parse<I: IntoIterator<Item = OsString>>(prog: &str, args: I) -> Result<Pa
             continue;
         }
         if let Some(long) = text.strip_prefix("--") {
-            let (name, value) = match long.split_once('=') {
+            let (raw_name, value) = match long.split_once('=') {
                 Some((name, value)) => (name, Some(value)),
                 None => (long, None),
             };
+            let name = resolve_long(prog, raw_name)?;
+            let no_value = |name: &str| -> Result<(), String> {
+                if value.is_some() {
+                    Err(format!(
+                        "{prog}: option '--{name}' doesn't allow an argument"
+                    ))
+                } else {
+                    Ok(())
+                }
+            };
             match name {
-                "help" => return Ok(Parsed::Help),
-                "version" => return Ok(Parsed::Version),
+                "help" => {
+                    no_value(name)?;
+                    return Ok(Parsed::Help);
+                }
+                "version" => {
+                    no_value(name)?;
+                    return Ok(Parsed::Version);
+                }
                 "force" => {
+                    no_value(name)?;
                     options.force = true;
                     options.interactive = Interactive::Never;
                 }
-                "recursive" => options.recursive = true,
-                "dir" => options.dir = true,
-                "verbose" => options.verbose = true,
-                "one-file-system" => options.one_file_system = true,
-                "no-preserve-root" => options.preserve_root = false,
-                "preserve-root" => options.preserve_root = true,
-                "recycle" => options.recycle = true,
-                "quiet" => options.quiet = true,
-                "nice" => options.nice = true,
+                "recursive" => {
+                    no_value(name)?;
+                    options.recursive = true;
+                }
+                "dir" => {
+                    no_value(name)?;
+                    options.dir = true;
+                }
+                "verbose" => {
+                    no_value(name)?;
+                    options.verbose = true;
+                }
+                "one-file-system" => {
+                    no_value(name)?;
+                    options.one_file_system = true;
+                }
+                "no-preserve-root" => {
+                    no_value(name)?;
+                    options.preserve_root = PreserveRoot::None;
+                }
+                "preserve-root" => {
+                    options.preserve_root = match value {
+                        None => PreserveRoot::Root,
+                        Some("all") => PreserveRoot::All,
+                        Some(other) => {
+                            return Err(format!(
+                                "{prog}: invalid argument '{other}' for '--preserve-root'"
+                            ));
+                        }
+                    };
+                }
+                "recycle" => {
+                    no_value(name)?;
+                    options.recycle = true;
+                }
+                "quiet" => {
+                    no_value(name)?;
+                    options.quiet = true;
+                }
+                "nice" => {
+                    no_value(name)?;
+                    options.nice = true;
+                }
                 "interactive" => {
                     options.interactive = match value {
                         None => Interactive::Always,
@@ -153,7 +215,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(prog: &str, args: I) -> Result<Pa
                     };
                     options.threads = parse_threads(prog, &value)?;
                 }
-                _ => return Err(format!("{prog}: unrecognized option '--{name}'")),
+                _ => unreachable!("resolve_long returns a known long option"),
             }
             continue;
         }
@@ -190,6 +252,45 @@ pub fn parse<I: IntoIterator<Item = OsString>>(prog: &str, args: I) -> Result<Pa
         operands.push(arg);
     }
     Ok(Parsed::Run(options, operands))
+}
+
+/// 长选项名表（含 rrm 扩展）。支持 GNU 风格无歧义前缀缩写；`--rec` 作为
+/// `--recursive` 的兼容别名（否则会与扩展 `--recycle` 冲突，`--re` 仍报歧义）。
+const LONG_OPTIONS: &[&str] = &[
+    "help",
+    "version",
+    "force",
+    "recursive",
+    "dir",
+    "verbose",
+    "one-file-system",
+    "no-preserve-root",
+    "preserve-root",
+    "recycle",
+    "quiet",
+    "interactive",
+    "threads",
+    "nice",
+];
+
+fn resolve_long(prog: &str, name: &str) -> Result<&'static str, String> {
+    if name == "rec" {
+        return Ok("recursive");
+    }
+    if let Some(exact) = LONG_OPTIONS.iter().find(|option| **option == name) {
+        return Ok(exact);
+    }
+    let mut matches = LONG_OPTIONS
+        .iter()
+        .copied()
+        .filter(|option| option.starts_with(name));
+    let first = matches.next();
+    let second = matches.next();
+    match (first, second) {
+        (Some(one), None) => Ok(one),
+        (Some(_), Some(_)) => Err(format!("{prog}: option '--{name}' is ambiguous")),
+        (None, _) => Err(format!("{prog}: unrecognized option '--{name}'")),
+    }
 }
 
 fn next_value<I: Iterator<Item = OsString>>(
@@ -309,7 +410,58 @@ mod tests {
 
     #[test]
     fn preserve_root_is_the_default() {
-        assert!(options(&["-r", "x"]).preserve_root);
-        assert!(!options(&["-r", "--no-preserve-root", "x"]).preserve_root);
+        assert_eq!(options(&["-r", "x"]).preserve_root, PreserveRoot::Root);
+        assert_eq!(
+            options(&["-r", "--no-preserve-root", "x"]).preserve_root,
+            PreserveRoot::None
+        );
+        assert_eq!(
+            options(&["-r", "--preserve-root=all", "x"]).preserve_root,
+            PreserveRoot::All
+        );
+        assert!(parse_args(&["--preserve-root=bogus", "x"]).is_err());
+    }
+
+    #[test]
+    fn long_options_reject_arguments_they_do_not_take() {
+        for args in [
+            &["--force=yes"][..],
+            &["--recursive=1"],
+            &["--dir=x"],
+            &["--verbose=1"],
+            &["--one-file-system=x"],
+            &["--no-preserve-root=x"],
+            &["--recycle=x"],
+            &["--quiet=1"],
+            &["--nice=1"],
+            &["--help=x"],
+        ] {
+            let err = parse_args(args).err().expect("must reject value");
+            assert!(
+                err.contains("doesn't allow an argument"),
+                "{args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_options_accept_unambiguous_prefixes() {
+        assert!(options(&["--rec", "x"]).recursive);
+        assert!(options(&["--recu", "x"]).recursive);
+        assert!(options(&["--for", "x"]).force);
+        assert!(options(&["--qu", "x"]).quiet);
+        assert!(options(&["--inter=once", "x"]).interactive == Interactive::Once);
+        assert!(
+            parse_args(&["--re", "x"])
+                .err()
+                .unwrap()
+                .contains("ambiguous")
+        );
+        assert!(
+            parse_args(&["--zz", "x"])
+                .err()
+                .unwrap()
+                .contains("unrecognized")
+        );
     }
 }

@@ -163,3 +163,27 @@ fn preserve_root_refuses_a_globalroot_device_volume() {
         out.stderr
     );
 }
+
+#[test]
+fn preserve_root_all_refuses_volume_root_and_allows_normal_dirs() {
+    let out = run(&["-r", "--preserve-root=all", r"C://"], None);
+    assert_eq!(out.status, 1);
+    assert!(
+        out.stderr_has("it is dangerous to operate recursively"),
+        "{}",
+        out.stderr
+    );
+
+    let sb = Sandbox::new("preserve-all-normal");
+    sb.file("d/a.txt", "x");
+    let out = run(
+        &[
+            "-r",
+            "--preserve-root=all",
+            sb.path("d").to_string_lossy().as_ref(),
+        ],
+        None,
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d"));
+}

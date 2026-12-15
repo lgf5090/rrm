@@ -168,6 +168,7 @@ unsafe extern "system" {
         buf: *mut core::ffi::c_void,
         len: u32,
     ) -> i32;
+    fn GetVolumePathNameW(path: *const u16, out: *mut u16, len: u32) -> i32;
     #[cfg(test)]
     fn QueryDosDeviceW(device: *const u16, target: *mut u16, max: u32) -> u32;
 }
@@ -934,6 +935,22 @@ fn volume_name(root: &Path) -> Option<String> {
     // SAFETY: root 以 0 结尾；name 是可写出参，长度一同传入。
     let ok = unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) };
     (ok != 0).then(|| String::from_utf16_lossy(&name).trim_end_matches('\0').to_owned())
+}
+
+/// `path` 所在的卷挂载点路径（`GetVolumePathNameW`，如 `C://` 或 `C://mnt//`）。
+/// 用于 `--preserve-root=all`：目录与它的父目录返回值不同 ⇒ 它是挂载点。
+pub fn volume_path_name(path: &Path) -> Option<String> {
+    let name = wide(path);
+    let mut buffer = vec![0u16; 512];
+    // SAFETY: name 以 0 结尾；buffer 可写且长度正确。
+    let ok = unsafe {
+        GetVolumePathNameW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
 /// `path` 所在卷的 GUID 名（用于 `--one-file-system` 记录起始卷）。

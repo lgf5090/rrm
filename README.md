@@ -56,7 +56,7 @@ rrm -- -weird-name             # "--" 之后的都当作路径
 | `-I` | 删除超过三个文件、或递归删除之前询问一次 |
 | `--interactive[=WHEN]` | `never`、`once`（等于 `-I`）、`always`（等于 `-i`）；不带 `WHEN` 时等于 `always` |
 | `--one-file-system` | 递归时跳过挂载到其他卷的目录挂载点（提示并保留；同卷 junction/符号链接只删链接本身） |
-| `--preserve-root` | 不删除卷根（默认） |
+| `--preserve-root[=all]` | 不删除卷根（默认）；`=all` 时也拒绝挂载点目录 |
 | `--no-preserve-root` | 不特殊对待卷根 |
 | `-d, --dir` | 删除空目录 |
 | `-r, -R, --recursive` | 递归删除目录及其内容 |
@@ -135,7 +135,8 @@ rrm: it is dangerous to operate recursively on 'C:\'
 ### 安全护栏
 
 - `rm -r .`、`rm -r ..`、`rm -r a/.` 一律拒绝（按**操作数原文**判断，不做规范化）。
-- `--preserve-root`（默认）：递归操作卷根（`C:\`）会被拒绝，需显式 `--no-preserve-root`。
+- `--preserve-root`（默认）：递归操作卷根（`C:\`）会被拒绝，需显式 `--no-preserve-root`；
+  `--preserve-root=all` 时连挂载到其他卷的目录挂载点也一并拒绝。
 - 链接、junction、挂载点只删链接本身，从不跟随；`--one-file-system` 时跳过挂到其他卷的挂载点（同卷 junction/目录符号链接照常只删链接）。
 - 路径统一转成 `\\?\` 形式再操作：超过 260 字符的长路径、行尾点/空格、`con`、`nul`
   这类名字都能处理。

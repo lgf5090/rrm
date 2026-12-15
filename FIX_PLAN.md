@@ -982,7 +982,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 - **进度记录**：2026-12-15 完成。`main::prog()` 取 `argv[0]` 文件茎（`OnceLock`，空则回退 `rrm`），全部错误/提示/版本前缀改为 `prog()`；`cli::parse(prog, args)` 接收程序名用于错误串（单测仍传 `rrm`），`--help` 文本保留 `rrm` 用法行。操作数改为 `OsString`：`cli::Parsed::Run(Options, Vec<OsString>)`，`paths::map<S: AsRef<OsStr>>` 保留 `Mapped.original: OsString` 与一次性 lossy `display: String`（含未配对代理单测）；`refuses_dot`/`is_relative_operand` 及显示改读取 `display`，映射失败错误用 `text.to_string_lossy()`。README 输出节补充 argv[0] 说明。
   - 新增测试：`rm_basic.rs::error_prefix_follows_argv0`（复制二进制为 `rm.exe`，`--nope` 报 `rm: unrecognized option` + `Try 'rm --help'`）；`paths.rs::the_original_operand_is_kept_as_an_os_string`（`OsStringExt::from_wide` 含孤立代理）。`cargo test --bin rrm` 41 passed，`--test rm_basic/rm_paths/rm_guards` 27+11+13 全过，clippy 干净。
 
-### T3.6 长选项严格解析 + 前缀缩写 + `--preserve-root=all`（F-13） `[ ]`
+### T3.6 长选项严格解析 + 前缀缩写 + `--preserve-root=all`（F-13） `[x]`
 
 - **优先级/预计/依赖**：P2 / 2h / T0.1 ｜ **对应报告**：F-13
 - **改法**：
@@ -991,7 +991,9 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
   3. `--preserve-root=all`：`Options.preserve_root` 改枚举 `PreserveRoot { None, Root, All }`（默认 `Root`）；`All` 时在 `run()` 对每个操作数检查"操作数所在卷 != 父目录所在卷"→ 拒绝并提示；`--no-preserve-root` 置 `None`。帮助/README 更新。
 - **验收标准**：`--force=yes` 报错；`--preserve-root=all` 被正确识别并生效（对跨卷操作数拒绝）；`--rec` 等价 `--recursive`；`--re` 报歧义。
 - **新增测试**：`cli.rs` 单测一组；`rm_guards.rs` 解析用例。
-- **进度记录**：待办。
+- **进度记录**：2026-12-15 完成。`cli`：所有无值长选项带 `=值` 时报 `option '--x' doesn't allow an argument`；`LONG_OPTIONS` 名表 + `resolve_long` 精确优先、无歧义前缀唯一匹配、多个报 `is ambiguous`、无匹配报 `unrecognized`；`--interactive=once` 先拆 `=` 再解析缩写；`PreserveRoot { None, Root, All }`（默认 Root，`--no-preserve-root`→None，`--preserve-root=all`→All，其余值报 invalid argument）。`main`：`--preserve-root=all` 额外用 `win::volume_path_name`（`GetVolumePathNameW`）比较目录与父目录所在卷识别挂载点（`is_mount_point`），拒绝信息不变；`fast_dir_root` 同步排除。README/HELP 更新。
+  - 计划验收写 `--rec` 等价 `--recursive` 且 `--re` 歧义，但 `--recycle` 也以 `rec` 开头按纯前缀会歧义；决策 D-7：将 `rec` 作为 `--recursive` 的兼容别名（精确命中），`--re` 仍在 recursive/recycle 间报歧义。
+  - 测试：`cli` 新增 `long_options_reject_arguments_they_do_not_take`、`long_options_accept_unambiguous_prefixes` 并更新 `preserve_root_is_the_default`；`main` 新增 `mount_point_detection_matches_drive_root_and_not_plain_dirs`；`rm_guards.rs` 新增 `preserve_root_all_refuses_volume_root_and_allows_normal_dirs`。`cargo test --bin rrm --test rm_guards` 44+12 全过，clippy 干净。
 
 ### T3.7 `//server/share` 支持、拒绝 `\\.\`（F-14） `[ ]`
 
@@ -1088,6 +1090,7 @@ remove_dir_tree ─┬─ fast ─► purge::remove_tree（并行引擎，含监
 | D-4 | 2026-12-15 | 脚本 `-r`（stdin 非 TTY）走并行路径，树内 `NotFound` 一律忽略 | 与 GNU 递归删除习惯一致，且无交互风险 |
 | D-5 | 2026-12-15 | WSL 裸 POSIX 路径：Git Bash（`MSYSTEM`）下报错提示，不再自动探测 | 避免误删 WSL 内同名路径；cmd/PowerShell 下保留自动映射 |
 | D-6 | 2026-12-15 | 优先做 P-1 之外的 T2.2/T2.4/T2.5，再合并做 T2.7 | 降低大改风险，每步可独立验收 |
+| D-7 | 2026-12-15 | `--rec` 作为 `--recursive` 的兼容别名；`--re` 仍报歧义 | 扩展选项 `--recycle` 与 `--recursive` 共享 `rec` 前缀，纯前缀规则无法满足计划里 `--rec` 可用的验收 |
 
 ---
 

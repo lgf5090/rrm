@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 
-use cli::{Interactive, Options};
+use cli::{Interactive, Options, PreserveRoot};
 use paths::Mapped;
 use purge::{ItemKind, Sink};
 
@@ -122,11 +122,14 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
         }
     }
 
-    // --preserve-root：默认不递归操作卷根。
-    if options.recursive && options.preserve_root {
+    // --preserve-root：默认不递归操作卷根；=all 时也拒绝挂载点目录。
+    if options.recursive && options.preserve_root != PreserveRoot::None {
+        let check_mounts = options.preserve_root == PreserveRoot::All;
         let mut kept = Vec::new();
         for entry in mapped {
-            if is_volume_root(&entry.path) {
+            if is_volume_root(&entry.path)
+                || (check_mounts && is_mount_point(&entry.path))
+            {
                 eprintln!(
                     "{}: it is dangerous to operate recursively on {}",
                     prog(),
@@ -259,7 +262,10 @@ fn fast_dir_root(map: &Mapped, options: &Options) -> Option<PathBuf> {
     if is_relative_operand(&map.display) && is_cwd_or_ancestor(&path) {
         return None;
     }
-    if options.preserve_root && is_volume_root(&path) {
+    if options.preserve_root != PreserveRoot::None
+        && (is_volume_root(&path)
+            || (options.preserve_root == PreserveRoot::All && is_mount_point(&path)))
+    {
         return None;
     }
     let native = win::verbatim_absolute(&path);
@@ -673,6 +679,18 @@ fn is_cwd_or_ancestor(path: &Path) -> bool {
     cwd.len() > path.len() && cwd.starts_with(&path) && cwd.as_bytes().get(path.len()) == Some(&b'\\')
 }
 
+/// `path` 是不是挂载点目录（自身所在卷与父目录不同，如 `C://mnt` 上挂了别的卷）。
+fn is_mount_point(path: &Path) -> bool {
+    let abs = absolute(path);
+    let Some(parent) = abs.parent() else {
+        return true;
+    };
+    match (win::volume_path_name(&abs), win::volume_path_name(parent)) {
+        (Some(child), Some(par)) => !child.eq_ignore_ascii_case(&par),
+        _ => false,
+    }
+}
+
 fn is_volume_root(path: &Path) -> bool {
     let abs = absolute(path);
     if abs.parent().is_none() {
@@ -735,6 +753,16 @@ mod tests {
         assert!(is_volume_root(&root), "{}", root.display());
         let sub = PathBuf::from(format!(r"\\?\GLOBALROOT{device}\Windows"));
         assert!(!is_volume_root(&sub), "{}", sub.display());
+    }
+
+    #[test]
+    fn mount_point_detection_matches_drive_root_and_not_plain_dirs() {
+        assert!(is_mount_point(Path::new(r"C://")));
+        let dir = std::env::temp_dir().join(format!("rrm-mount-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let verdict = is_mount_point(&dir);
+        let _ = fs::remove_dir(&dir);
+        assert!(!verdict, "plain temp dir must not look like a mount point");
     }
 
     #[test]
