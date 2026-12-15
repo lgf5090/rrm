@@ -238,7 +238,11 @@ fn place(
                 if written.is_err() || !complete {
                     let _ = fs::remove_file(&info);
                     if verbose {
-                        eprintln!("  {}：$I 记录没写成功", shown.display());
+                        eprintln!(
+                            "{}: cannot recycle {}: $I record was not written",
+                            crate::prog(),
+                            crate::quote(&shown.to_string_lossy())
+                        );
                     }
                     return Err("$I 记录没写成功".to_owned());
                 }
@@ -246,7 +250,11 @@ fn place(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 if verbose {
-                    eprintln!("  {}：$I 记录没写成功 {error}", shown.display());
+                    eprintln!(
+                        "{}: cannot recycle {}: $I record was not written: {error}",
+                        crate::prog(),
+                        crate::quote(&shown.to_string_lossy())
+                    );
                 }
                 return Err(format!("$I 记录没写成功: {error}"));
             }
@@ -254,14 +262,22 @@ fn place(
         if let Err(error) = win::move_no_replace(path, &item) {
             let _ = fs::remove_file(&info);
             if verbose {
-                eprintln!("  {}：改名失败 {error}", shown.display());
+                eprintln!(
+                    "{}: cannot recycle {}: rename into the recycle bin failed: {error}",
+                    crate::prog(),
+                    crate::quote(&shown.to_string_lossy())
+                );
             }
             return Err(format!("改名到回收站失败（文件可能正被占用）: {error}"));
         }
         return Ok(item);
     }
     if verbose {
-        eprintln!("  {}：$I 名字连续撞名", shown.display());
+        eprintln!(
+            "{}: cannot recycle {}: $I name collision",
+            crate::prog(),
+            crate::quote(&shown.to_string_lossy())
+        );
     }
     Err("回收站里 $I 名字连续撞名（8 次），未移动文件".to_owned())
 }

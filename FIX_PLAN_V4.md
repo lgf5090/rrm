@@ -25,9 +25,10 @@
   - `refuses_dot` 识别 `//?/`、`//?/UNC/` 与 `\\?\` 同样走 verbatim 分支（或基于映射后路径判断），同时保留 `.`/`..` 拒绝。
   - 测试：`//?/C:/.../...` 可删；`//?/C:/a/.`、`/..` 仍拒绝；现有 7 种归一化用例保持。
   - 验证：`refuses_dot` 单测 4 项新断言 + 集成 `a_forward_verbatim_triple_dot_name_is_also_a_real_name`；`rm_guards` 13 passed，clippy 干净。
-- [ ] **T1.3 SEC-4 + SEC-5 输出转义补缺**：
+- [x] **T1.3 SEC-4 + SEC-5 输出转义补缺**：
   - `quote()` 覆盖 Unicode Cf/行分隔符（U+061C, U+200B–200F, U+202A–202E, U+2060–2069, U+FEFF, U+2028/2029 等），单测。
   - `recycle.rs` verbose 失败输出统一走 `prog()` + `quote()`（不再裸 `shown.display()`）。
+  - 验证：`cargo test --bin rrm` 52 passed（新增 Unicode 格式字符单测）；clippy 干净。
 - [ ] **T1.4 SEC-3 + SEC-7 win.rs 加固**：
   - `user_sid` 改用对齐 `Vec<u64>` 缓冲，循环处理 `ERROR_INSUFFICIENT_BUFFER`；确保 token 全路径关闭。
   - `nt_open_relative` 长度改 `u16::try_from`，超长返回错误而非 release 截断。

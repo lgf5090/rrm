@@ -18,10 +18,27 @@ use cli::{Interactive, Options, PreserveRoot};
 use paths::Mapped;
 use purge::{ItemKind, Sink};
 
-/// 把名字包成 shell 安全的形式：普通名字 `'name'`；含控制字符或单引号时用 `$'...'`
-/// （`\n` `\r` `\t` `\\` `\'`，其余控制字符按 UTF-8 字节写成 `\xNN`）。
+/// 哪些字符在单引号里也不安全：Cc 控制字符、单引号，以及会被终端当成格式控制的
+/// Cf 字符（bidi 覆盖/隔离、零宽、BOM）和行/段分隔符。
+fn needs_escape(c: char) -> bool {
+    c.is_control()
+        || c == '\''
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+}
+
+/// 把名字包成 shell 安全的形式：普通名字 `'name'`；含控制字符、格式字符或单引号时用 `$'...'`
+/// （`\n` `\r` `\t` `\\` `\'`，其余按 UTF-8 字节写成 `\xNN`）。
 pub fn quote(name: &str) -> String {
-    if !name.chars().any(|c| c.is_control() || c == '\'') {
+    if !name.chars().any(needs_escape) {
         return format!("'{name}'");
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -34,7 +51,7 @@ pub fn quote(name: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\\' => out.push_str("\\\\"),
             '\'' => out.push_str("\\'"),
-            c if c.is_control() => {
+            c if needs_escape(c) => {
                 let mut buf = [0u8; 4];
                 for b in c.encode_utf8(&mut buf).as_bytes() {
                     out.push('\\');
@@ -783,6 +800,15 @@ mod tests {
         assert_eq!(quote("a\nb\x1b"), "$'a\\nb\\x1b'");
         assert_eq!(quote("it's"), "$'it\\'s'");
         assert_eq!(quote("a\\b"), "'a\\b'");
+    }
+
+    #[test]
+    fn quote_escapes_unicode_format_and_line_separator_characters() {
+        assert_eq!(quote("a\u{202E}b"), "$'a\\xe2\\x80\\xaeb'");
+        assert_eq!(quote("a\u{2066}b"), "$'a\\xe2\\x81\\xa6b'");
+        assert_eq!(quote("a\u{2028}b"), "$'a\\xe2\\x80\\xa8b'");
+        assert_eq!(quote("a\u{200B}b"), "$'a\\xe2\\x80\\x8bb'");
+        assert_eq!(quote("中文.txt"), "'中文.txt'");
     }
 
     #[test]
