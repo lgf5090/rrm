@@ -56,7 +56,7 @@ impl Sandbox {
     pub fn msys(&self, path: &Path) -> String {
         let text = path.to_string_lossy();
         let bytes = text.as_bytes();
-        format!("/{}{}", (bytes[0] as char).to_ascii_lowercase(), &text[2..].replace('\\', "/"))
+        format!("/{}{}", (bytes[0] as char).to_ascii_lowercase(), text[2..].replace('\\', "/"))
     }
 
     /// 绝对路径的 WSL 挂载写法（`/mnt/c/dir/x`）。
