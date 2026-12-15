@@ -155,6 +155,17 @@ fn dash_file(sb: &Sandbox) {
     sb.file("-f", "x");
 }
 
+fn read_only_dir(sb: &Sandbox) {
+    let inner = sb.file("d/sub/a.txt", "x");
+    let sub = inner.parent().unwrap().to_path_buf();
+    sb.read_only(&sub);
+}
+
+fn read_only_empty_dir(sb: &Sandbox) {
+    let dir = sb.dir("d");
+    sb.read_only(&dir);
+}
+
 fn link_tree(sb: &Sandbox) {
     sb.file("target/keep.txt", "keep");
     sb.file("d/a.txt", "a");
@@ -334,6 +345,28 @@ fn a_dot_is_refused() {
         setup: one_file,
         options: &["-rf"],
         operands: &["."],
+        input: None,
+    });
+}
+
+#[test]
+fn a_read_only_directory_with_recursive() {
+    compare(&Scenario {
+        name: "read-only-dir-r",
+        setup: read_only_dir,
+        options: &["-r"],
+        operands: &["d"],
+        input: None,
+    });
+}
+
+#[test]
+fn a_read_only_empty_directory_with_dir() {
+    compare(&Scenario {
+        name: "read-only-dir-d",
+        setup: read_only_empty_dir,
+        options: &["-d"],
+        operands: &["d"],
         input: None,
     });
 }

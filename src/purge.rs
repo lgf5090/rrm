@@ -602,7 +602,8 @@ pub fn remove_tree_seq(top: &Path, one_file_system: bool, sink: &mut dyn Sink) -
             // 先放手自己开着的句柄，免得挡住目录本身的删除。
             drop(frame.handle.take());
             if sink.allow(ItemKind::Dir, &frame.path, frame.attrs) {
-                match fs::remove_dir(&frame.path) {
+                // 只读目录要先清掉只读属性再删（与并行引擎的 done() 一致）。
+                match delete_dir(&frame.path) {
                     Ok(()) => sink.removed(ItemKind::Dir, &frame.path),
                     Err(e) => sink.failed(&frame.path, &e),
                 }

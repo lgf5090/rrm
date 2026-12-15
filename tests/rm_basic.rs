@@ -189,6 +189,30 @@ fn force_deletes_read_only_directories_inside_a_tree() {
 }
 
 #[test]
+fn recursive_removes_a_read_only_directory_in_script_mode() {
+    // 非终端 stdin：没有交互询问，`-r` 也应能删掉只读子目录（与 Git rm 一致）。
+    let sb = Sandbox::new("read-only-dir-seq");
+    let inner = sb.file("d/sub/a.txt", "x");
+    let sub = inner.parent().unwrap().to_path_buf();
+    sb.read_only(&sub);
+
+    let out = run(&["-r", sb.path("d").to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d"));
+}
+
+#[test]
+fn dir_flag_removes_a_read_only_empty_directory() {
+    let sb = Sandbox::new("read-only-empty-dir");
+    let ro = sb.dir("ro");
+    sb.read_only(&ro);
+
+    let out = run(&["-d", ro.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!ro.exists());
+}
+
+#[test]
 fn force_deletes_read_only_files_without_asking() {
     let sb = Sandbox::new("read-only-force");
     let file = sb.file("ro.txt", "x");

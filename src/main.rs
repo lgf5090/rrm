@@ -221,7 +221,7 @@ fn remove_operand(
                 }
             }
         }
-        return match fs::remove_dir(&native) {
+        return match purge::delete_dir(&native) {
             Ok(()) => {
                 if options.verbose {
                     print_removed(map, kind, &path);
