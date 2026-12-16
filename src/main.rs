@@ -180,7 +180,7 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
 
     let mut batch = options
         .recycle
-        .then(|| recycle::Batch::new(options.verbose));
+        .then(|| recycle::Batch::new(options.verbose, options.threads));
     let mut cancelled = false;
     let exec = Execution::for_options(options, batch.is_some());
     // 每个操作数只分类一次（属性/重开句柄结果缓存），执行阶段只消费 Target。

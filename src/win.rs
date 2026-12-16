@@ -13,8 +13,8 @@ use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::AsRawHandle as _;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 pub const ATTR_READONLY: u32 = 0x1;
 pub const ATTR_DIRECTORY: u32 = 0x10;
@@ -770,6 +770,30 @@ impl Dir {
     /// 64 KiB 枚举缓冲按线程复用：每个目录都分配并清零一次是目录密集树的主要
     /// 用户态固定开销（数千目录就是数百 MiB 的清零写入）。
     pub fn list(&self) -> io::Result<Vec<Child>> {
+        self.list_with_buffer()
+    }
+
+    fn list_with_buffer(&self) -> io::Result<Vec<Child>> {
+        let mut out = Vec::new();
+        self.for_each_entry(|kind, attrs, size, tag, units| {
+            out.push(Child {
+                name: units.to_vec().into_boxed_slice(),
+                attrs,
+                size,
+                kind,
+                reparse_tag: tag,
+            });
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// 逐条枚举原始信息但不物化 `Child`/名字：`visit` 返回 false 立即停止。
+    /// 用于统计大小等只需要属性/大小的遍历，文件夹名字才按需复制。
+    fn for_each_entry(
+        &self,
+        mut visit: impl FnMut(Kind, u32, u64, u32, &[u16]) -> bool,
+    ) -> io::Result<()> {
         thread_local! {
             static LIST_BUFFER: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
         }
@@ -778,13 +802,12 @@ impl Dir {
             if buffer.len() < 8192 {
                 buffer.resize(8192, 0);
             }
-            self.list_with_buffer(&mut buffer)
+            self.scan_entries(&mut buffer, &mut visit)
         })
     }
 
-    fn list_with_buffer(&self, buffer: &mut [u64]) -> io::Result<Vec<Child>> {
+    fn scan_entries(&self, buffer: &mut [u64], visit: &mut EntryVisitor<'_>) -> io::Result<()> {
         let buffer_bytes = (buffer.len() * 8) as u32;
-        let mut out = Vec::new();
         let mut restart = 1u8;
         loop {
             let mut status = IoStatusBlock::default();
@@ -837,17 +860,14 @@ impl Dir {
                         (_, true) => Kind::Dir,
                         _ => Kind::File,
                     };
-                    out.push(Child {
-                        name: units.to_vec().into_boxed_slice(),
-                        attrs,
-                        size: info.end_of_file as u64,
-                        kind,
-                        reparse_tag: if attrs & ATTR_REPARSE != 0 {
-                            info.ea_size
-                        } else {
-                            0
-                        },
-                    });
+                    let tag = if attrs & ATTR_REPARSE != 0 {
+                        info.ea_size
+                    } else {
+                        0
+                    };
+                    if !visit(kind, attrs, info.end_of_file as u64, tag, units) {
+                        return Ok(());
+                    }
                 }
                 let step = info.next_entry_offset as usize;
                 if step == 0 {
@@ -858,7 +878,7 @@ impl Dir {
             // NtQueryDirectoryFile 返回 STATUS_SUCCESS 只表示这一批取到了条目，
             // 目录没读完时要继续调用，直到 STATUS_NO_MORE_FILES。
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -1041,16 +1061,168 @@ pub fn attributes(path: &Path) -> io::Result<u32> {
     }
 }
 
+type PendingDir = (Arc<Dir>, Option<Box<[u16]>>);
+type EntryVisitor<'a> = dyn FnMut(Kind, u32, u64, u32, &[u16]) -> bool + 'a;
+
+struct TreeSizeState {
+    /// (父目录句柄, 子目录名)：弹出时才只读打开子目录，句柄数随深度/在途父目录受控。
+    pending: Vec<PendingDir>,
+    active: usize,
+    waiters: usize,
+}
+
+struct TreeSizeShared {
+    state: Mutex<TreeSizeState>,
+    ready: Condvar,
+    bytes: AtomicU64,
+    files: AtomicU64,
+    stop: AtomicBool,
+    failed: AtomicBool,
+    limit: Option<u64>,
+}
+
 /// 子树里文件的总字节数与个数（只看目录列表，不打开文件；不跟随链接）。
 /// `limit` 给定时，累计字节一旦超过它就提前返回（回收站容量检查不必扫完整棵树）。
+#[cfg(test)]
 pub fn tree_size(dir: &Path, limit: Option<u64>) -> Option<(u64, u64)> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    tree_size_with_threads(dir, limit, threads)
+}
+
+/// 同 [`tree_size`]，可指定并行线程上限（`-j 1` 时完全单线程）。
+pub fn tree_size_with_threads(
+    dir: &Path,
+    limit: Option<u64>,
+    threads: usize,
+) -> Option<(u64, u64)> {
     let root = Arc::new(open_dir_handle(dir).ok()?);
+    let workers = threads.clamp(1, 32);
+    if workers <= 1 {
+        return tree_size_sequential(root, limit);
+    }
+    let shared = TreeSizeShared {
+        state: Mutex::new(TreeSizeState {
+            pending: vec![(Arc::clone(&root), None)],
+            active: 0,
+            waiters: 0,
+        }),
+        ready: Condvar::new(),
+        bytes: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        stop: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        limit,
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let shared = &shared;
+            scope.spawn(move || tree_size_worker(shared));
+        }
+    });
+    if shared.failed.load(Ordering::Relaxed) || cancel_flag().load(Ordering::Relaxed) {
+        return None;
+    }
+    Some((
+        shared.bytes.load(Ordering::Relaxed),
+        shared.files.load(Ordering::Relaxed),
+    ))
+}
+
+fn tree_size_worker(shared: &TreeSizeShared) {
+    loop {
+        let (parent, name) = {
+            let mut state = shared.state.lock().unwrap();
+            loop {
+                if shared.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(item) = state.pending.pop() {
+                    state.active += 1;
+                    break item;
+                }
+                if state.active == 0 {
+                    return;
+                }
+                state.waiters += 1;
+                state = shared.ready.wait(state).unwrap();
+                state.waiters -= 1;
+            }
+        };
+        let current = match name {
+            Some(name) => match parent.open_child_dir_readonly(&name) {
+                Ok(dir) => Arc::new(dir),
+                Err(_) => {
+                    shared.failed.store(true, Ordering::Relaxed);
+                    shared.stop.store(true, Ordering::Relaxed);
+                    let mut state = shared.state.lock().unwrap();
+                    state.active -= 1;
+                    shared.ready.notify_all();
+                    return;
+                }
+            },
+            None => parent,
+        };
+        let mut children: Vec<Box<[u16]>> = Vec::new();
+        let scanned = current.for_each_entry(|kind, attrs, size, _tag, units| {
+            if shared.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if cancel_flag().load(Ordering::Relaxed) {
+                shared.stop.store(true, Ordering::Relaxed);
+                return false;
+            }
+            match kind {
+                Kind::Dir => {
+                    children.push(units.to_vec().into_boxed_slice());
+                    true
+                }
+                Kind::DirLink => true,
+                Kind::File => {
+                    if attrs & ATTR_REPARSE == 0 {
+                        shared.files.fetch_add(1, Ordering::Relaxed);
+                        let total = shared
+                            .bytes
+                            .fetch_add(size, Ordering::Relaxed)
+                            .saturating_add(size);
+                        if shared.limit.is_some_and(|max| total > max) {
+                            shared.stop.store(true, Ordering::Relaxed);
+                            return false;
+                        }
+                    }
+                    true
+                }
+            }
+        });
+        if scanned.is_err() {
+            shared.failed.store(true, Ordering::Relaxed);
+            shared.stop.store(true, Ordering::Relaxed);
+        }
+        let stopping = shared.stop.load(Ordering::Relaxed);
+        let pushed = if stopping { 0 } else { children.len() };
+        let mut state = shared.state.lock().unwrap();
+        if !stopping {
+            for name in children {
+                state.pending.push((Arc::clone(&current), Some(name)));
+            }
+        }
+        state.active -= 1;
+        let done = state.active == 0 && state.pending.is_empty();
+        if stopping || done {
+            shared.ready.notify_all();
+        } else if pushed > 0 && state.waiters > 0 {
+            let wake = pushed.min(state.waiters);
+            drop(state);
+            for _ in 0..wake {
+                shared.ready.notify_one();
+            }
+        }
+    }
+}
+
+fn tree_size_sequential(root: Arc<Dir>, limit: Option<u64>) -> Option<(u64, u64)> {
     let mut bytes = 0u64;
     let mut files = 0u64;
-    // 栈里存 (父目录句柄, 子目录名)，弹出时才只读打开子目录：
-    // 不能用「一次 list 打开全部兄弟目录」的方式让句柄数随目录宽度爆炸。
-    type Pending = (Arc<Dir>, Option<Box<[u16]>>);
-    let mut pending: Vec<Pending> = vec![(root, None)];
+    let mut pending: Vec<PendingDir> = vec![(root, None)];
     while let Some((parent, name)) = pending.pop() {
         if cancel_flag().load(Ordering::Relaxed) {
             return None;
@@ -1059,20 +1231,41 @@ pub fn tree_size(dir: &Path, limit: Option<u64>) -> Option<(u64, u64)> {
             Some(name) => Arc::new(parent.open_child_dir_readonly(&name).ok()?),
             None => parent,
         };
-        for child in current.list().ok()? {
-            match child.kind {
-                Kind::Dir => pending.push((Arc::clone(&current), Some(child.name))),
-                Kind::DirLink => {}
-                Kind::File => {
-                    if child.attrs & ATTR_REPARSE == 0 {
-                        bytes = bytes.saturating_add(child.size);
-                        files += 1;
-                        if limit.is_some_and(|max| bytes > max) {
-                            return Some((bytes, files));
+        let mut stopped = false;
+        current
+            .for_each_entry(|kind, attrs, size, _tag, units| {
+                if cancel_flag().load(Ordering::Relaxed) {
+                    stopped = true;
+                    return false;
+                }
+                match kind {
+                    Kind::Dir => {
+                        pending.push((
+                            Arc::clone(&current),
+                            Some(units.to_vec().into_boxed_slice()),
+                        ));
+                        true
+                    }
+                    Kind::DirLink => true,
+                    Kind::File => {
+                        if attrs & ATTR_REPARSE == 0 {
+                            bytes = bytes.saturating_add(size);
+                            files += 1;
+                            if limit.is_some_and(|max| bytes > max) {
+                                stopped = true;
+                                return false;
+                            }
                         }
+                        true
                     }
                 }
-            }
+            })
+            .ok()?;
+        if cancel_flag().load(Ordering::Relaxed) {
+            return None;
+        }
+        if stopped {
+            return Some((bytes, files));
         }
     }
     Some((bytes, files))
@@ -1960,6 +2153,65 @@ mod tests {
         assert!(early_bytes > 10, "bytes={early_bytes}");
         assert!(early_files < 20, "应提前返回: files={early_files}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_tree_size_matches_single_threaded_and_respects_limit() {
+        let dir = std::env::temp_dir().join(format!("rrm-win-psize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for d in 0..32 {
+            let sub = dir.join(format!("d{d:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..5 {
+                fs::write(sub.join(format!("f{f}.bin")), [0u8; 3]).unwrap();
+            }
+        }
+        let expected = (32u64 * 5 * 3, 32u64 * 5);
+        let single = tree_size_with_threads(&dir, None, 1).unwrap();
+        let parallel = tree_size_with_threads(&dir, None, 8).unwrap();
+        assert_eq!(single, expected);
+        assert_eq!(parallel, expected);
+        let (limited_bytes, limited_files) = tree_size_with_threads(&dir, Some(18), 8).unwrap();
+        assert!(limited_bytes > 18, "{limited_bytes}");
+        assert!(limited_files < expected.1, "{limited_files}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_size_survives_a_subdirectory_acl_without_delete_rights() {
+        if std::env::var_os("RRM_TEST_ACL").is_none() {
+            return; // 门控：需要 icacls 修改 ACL
+        }
+        let base = std::env::temp_dir().join(format!("rrm-win-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("a.txt"), b"abcd").unwrap();
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let deny = std::process::Command::new("icacls")
+            .arg(&sub)
+            .args(["/deny", &format!("{user}:(DE)")])
+            .output();
+        let Ok(deny) = deny else {
+            let _ = fs::remove_dir_all(&base);
+            return;
+        };
+        if !deny.status.success() || user.is_empty() {
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        let parent = open_dir_handle(&base).unwrap();
+        let name: Vec<u16> = "sub".encode_utf16().collect();
+        let readonly_ok = parent.open_child_dir_readonly(&name).is_ok();
+        let size = tree_size_with_threads(&sub, None, 4);
+        let _ = std::process::Command::new("icacls")
+            .arg(&sub)
+            .args(["/remove:d", &user])
+            .output();
+        let _ = fs::remove_dir_all(&base);
+        assert!(readonly_ok, "只读打开不应要求 DELETE 权限");
+        assert_eq!(size, Some((4, 1)), "tree_size 不应因缺少 DELETE 权限失败");
     }
 
     #[test]

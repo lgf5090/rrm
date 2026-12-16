@@ -46,6 +46,7 @@ pub struct Batch {
     sid: Option<String>,
     policy: bool,
     verbose: bool,
+    threads: usize,
     volumes: HashMap<PathBuf, Volume>,
     /// 每个回收站的 `$I` 布局结论，一次运行只探一次。
     layouts: HashMap<PathBuf, bool>,
@@ -55,11 +56,12 @@ pub struct Batch {
 }
 
 impl Batch {
-    pub fn new(verbose: bool) -> Self {
+    pub fn new(verbose: bool, threads: usize) -> Self {
         Self {
             sid: win::user_sid(),
             policy: win::policy_allows(),
             verbose,
+            threads,
             volumes: HashMap::new(),
             layouts: HashMap::new(),
             moved: Vec::new(),
@@ -115,7 +117,7 @@ impl Batch {
             .max_mb
             .map(|mb| u64::from(mb).saturating_mul(1024 * 1024));
         let (size, files) = if is_dir {
-            win::tree_size(&verbatim, limit).ok_or_else(|| {
+            win::tree_size_with_threads(&verbatim, limit, self.threads).ok_or_else(|| {
                 crate::lang::pick(
                     "a subdirectory could not be listed",
                     "子树里有文件夹列不出来",

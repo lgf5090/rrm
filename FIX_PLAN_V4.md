@@ -88,7 +88,7 @@
   - 新增 `Dir::open_child_dir_readonly`（`FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE`，无 DELETE，不带备份意图）。
   - `tree_size` 改成栈存 `(Arc<父目录>, Option<子目录名>)`，弹出时才只读打开子目录；句柄数随深度/在途父目录受控；复用 `Dir::list` 线程本地缓冲。
   - `Batch::recycle` 复用 `self.sid.as_deref()`，去掉每操作数 clone。
-  - 未做（记录为 T4.7）：`tree_size` 并行扫描与“只累加大小、不物化文件条目名字”的专用迭代器；ACL 实测门控测试待管理员环境。
+  - 进阶（T4.7 已补）：`tree_size` 并行扫描与文件不物化名字的专用遍历；ACL 门控测试见 `RRM_TEST_ACL=1`。
   - 验证：`--bin rrm` 55 passed、`rm_basic` 28、`rm_links` 7；clippy 干净。
 - [x] **T3.3 ENG-1 基准脚本与 `RRM_STATS`（先决可观测性，核心项）**：
   - `bench.py`：任一退出码非 0 立即抛错；默认 trials=3；输出 `median/min/MAD/runs_ms/codes` 与子进程 CPU 中位（`OpenProcess`+`GetProcessTimes`）；新增 `dirs` 语料（quick 1,000 目录×2，完整 4,000×2）与 `cmd rd` 基线；`-j 8` 换 `-j 4`；JSON 记录 git HEAD、exe SHA-256、平台/CPU/UTC；保留 `--baseline`。
@@ -120,7 +120,10 @@
   - 新增 `src/lang.rs`：路径映射与回收站失败原因默认英文（rm 风格），`RRM_LANG=zh`/`zh-CN`/`zh_CN` 切回中文；verbose 失败输出已统一 `prog()`+`quote()`。
   - 多根并行批次错误先按操作数归属下标（最长前缀）排序、再按路径，修正原来纯路径排序打乱操作数顺序；`map_for_failed` 复用同一归属函数。
   - 验证：`rm_paths` 15 passed（新增英文默认与 `RRM_LANG=zh` 测试）；`rm_basic` 30、`rm_engine` 10 passed（新增两锁定根错误按 b→a 操作数顺序输出用例）；`--bin rrm` 61 passed；clippy/fmt 干净。
-- [-] **T4.7 PF-6 进阶**：延后。已完成只读打开、懒打开栈、线程本地枚举缓冲与 sid 复用；并行 `tree_size`/size-only 迭代器需要额外并发设计与 ACL 实测环境，未在无真实回收站 ACL 条件下盲改。
+- [x] **T4.7 PF-6 进阶**：
+  - `Dir` 增加无分配回调枚举 `for_each_entry`：`tree_size` 遍历只为子目录复制名字，文件只累加 size/计数，不再为文件构造 `Child`/`Box<[u16]>`。
+  - `tree_size_with_threads` 改为工作队列并行遍历（默认核数上限 8，`-j` 透传到 `Batch::new`；`-j 1` 走原单线程路径）；句柄仍按“父目录 + 名字”弹出时只读打开，句柄数随深度受控；limit/取消/失败提前停止并唤醒所有等待线程。
+  - 验证：`--bin rrm` 63 passed（新增并行/单线程一致与 limit 提前返回测试；`RRM_TEST_ACL=1` 下新增只读子目录 ACL 仍能统计测试通过）；`rm_basic` 30、`rm_links` 8 passed；clippy/fmt 干净。
 - [-] **T4.8 ENG-1 进阶**：延后。已落严格退出码、3 trials、MAD/min、子进程 CPU、dirs 语料与 cmd 基线；A/B 交替、更多语料、Defender/负载与 `RRM_STATS` 需较长基准会话，本轮未跑整套基准。
 - [-] **T4.9 PF-5 剩余**：延后。已实现并行 `-v`（行集合等价、完成顺序输出）；TTY 无 `-f` 的并行→只读交接涉及提示顺序/退出码竞态，需专门 ConPTY/差分测试，避免未验证改动破坏交互语义。
 
@@ -135,4 +138,5 @@
 | 2026-12-16 | T4.5 | Target 单入口重构完成：分类一次缓存、执行只消费 Target；批次边界释放 Entry 句柄避免重叠目录冲突，`-f` 下判型后 NotFound 静默；全量 **171 passed**。 |
 | 2026-12-16 | T2.5 | 顶层文件/链接操作数批量并行（256 窗口，并行判型+删除，混合窗口回退逐项）；2,000 同目录文件操作数 `rrm -f` 4,225→2,317 ms（1.82×）；新增批量/锁定文件用例。 |
 | 2026-12-16 | T4.6 | `RRM_LANG` 英文默认/中文回退；路径映射与回收站原因统一；多根错误按最长归属操作数下标再路径排序；新增 `RRM_LANG=zh` 与双锁定根顺序测试。 |
+| 2026-12-16 | T4.7 | `Dir::for_each_entry` 回调枚举不物化文件名字；`tree_size_with_threads` 并行工作队列 + limit/取消提前停止，`Batch::new` 透传 `-j`；ACL 测试 `RRM_TEST_ACL=1` 实测通过；`--bin rrm` 63 passed。 |
 | 2026-12-16 | 最终 | 全量 `cargo test` **177 passed**（61+30+23+9+13+18+8+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |
