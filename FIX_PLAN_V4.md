@@ -106,7 +106,7 @@
   - 验证：`--bin rrm` 54（移除旧回退单测）、`rm_basic` 28、`rm_engine` 8（含只读负载/共享删除/锁文件）passed；clippy 干净。
 - [x] **T4.2 SEC-2 顶层祖先 TOCTOU**：提权时最终路径比对或文档威胁模型。
   - 本轮选择文档化边界：README 安全护栏新增“祖先路径仍按普通 Win32 路径解析，提权/共享目录需限制父目录 ACL”的威胁模型说明；完整句柄链/提权最终路径比对未实现（保留为后续加固）。
-- [x] **T4.3 结构性/实验项（PF-7、PF-8、PF-9、SEC-8）**：
+- [x] **T4.3 结构性/实验项（PF-7、PF-8、PF-9、SEC-8）**：全部完成。
   - [x] **PF-7 Node 懒路径 + 槽位复用**：`Node.path` 只根节点保存，子节点存 `parent + Arc<[u16]> name`，报错/`-v` 时沿父链重建路径；`Queue.free` 复用已完成节点槽位；`Child.name` 改 `Arc<[u16]>` 共享同名；新增深层锁定文件错误路径断言。
   - [x] **PF-8 调速对照**：新增 `RRM_PACE=fixed`（关闭自适应、固定用 `-j` 上限，仅实验/基准用）；`paced()` 在 fixed 下不记录调速窗口；新增集成用例验证 fixed 模式输出无 pace 窗。
     - 对照实验（本机 NVMe，`dirs` 1000 目录×2 文件，每轮新建语料并交替 A/B）：默认 8 线程上限下 `fixed` 中位 4,014.0 ms vs adaptive 4,255.4 ms（−5.7%，各轮 3,627/3,853/4,175/5,328 vs 4,338/4,173/4,141/5,840，噪声大）；`-j 4` 下 fixed 4,059.0 vs adaptive 4,144.5 ms（−2.1%，within noise）。结论：按验收口径 fixed 4 档未稳定快过 5%，默认仍保持自适应冷启动；保留 `RRM_PACE=fixed` 供后续受控对照。
@@ -157,4 +157,4 @@
 | 2026-12-16 | PF-8 | 新增 `RRM_PACE=fixed` 调速对照开关；dirs 1000×2 交替实验：fixed8 −5.7%、fixed4 −2.1%（高噪声），未达 >5% 稳定阈值，保持默认自适应。 |
 | 2026-12-16 | SEC-8 | 去掉子目录相对打开/删链接的 `FILE_OPEN_FOR_BACKUP_INTENT`，顶层 `BACKUP_SEMANTICS` 保留；普通用户全量测试通过并更新威胁边界文档。 |
 | 2026-12-16 | PF-9 | 超大平坦目录 `for_each_entry` 流式枚举 + 分片内联删除（默认 >8192 条，`RRM_STREAM_AFTER` 测试钩子）；集成用例 300 文件+子目录验证无遗漏。 |
-| 2026-12-16 | 最终 | 全量 `cargo test` **177 passed**（61+30+23+9+13+18+8+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |
+| 2026-12-16 | 最终 | 全量 `cargo test` **189 passed**（64+31+23+13+13+21+8+15+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check`、`python -m py_compile scripts/bench.py` 均通过；源代码零第三方依赖不变。 |
