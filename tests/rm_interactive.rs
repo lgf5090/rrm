@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Sandbox, run};
+use common::{Sandbox, run, run_in_env};
 
 #[test]
 fn i_declines_and_accepts() {
@@ -297,4 +297,71 @@ fn i_read_only_file_is_called_write_protected() {
     );
     assert_eq!(out.status, 0);
     assert!(file.exists());
+}
+
+#[test]
+fn tty_recursive_parallel_hands_off_to_prompt_for_readonly_files() {
+    let sb = Sandbox::new("tty-handoff");
+    let dir = sb.path("d");
+    sb.file("d/a.txt", "a");
+    sb.file("d/sub/b.txt", "b");
+    let ro = sb.file("d/z-readonly.txt", "r");
+    sb.read_only(&ro);
+
+    let out = run_in_env(
+        None,
+        &["-r", dir.to_string_lossy().as_ref()],
+        Some("y\n"),
+        &[("RRM_TEST_TTY", "1")],
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(
+        out.stderr_has("remove write-protected regular file"),
+        "应提示只读文件: {}",
+        out.stderr
+    );
+    assert!(!dir.exists(), "接受后整棵树应删除");
+}
+
+#[test]
+fn tty_recursive_without_readonly_runs_without_any_prompt() {
+    let sb = Sandbox::new("tty-no-ro");
+    let dir = sb.path("d");
+    sb.file("d/a.txt", "a");
+    sb.file("d/sub/b.txt", "b");
+
+    let out = run_in_env(
+        None,
+        &["-r", dir.to_string_lossy().as_ref()],
+        None,
+        &[("RRM_TEST_TTY", "1")],
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(out.stderr.is_empty(), "不应询问: {}", out.stderr);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn tty_recursive_handoff_declined_readonly_keeps_it_and_verbose_still_lists_deleted() {
+    let sb = Sandbox::new("tty-handoff-no");
+    let dir = sb.path("d");
+    sb.file("d/a.txt", "a");
+    let ro = sb.file("d/ro.txt", "r");
+    sb.read_only(&ro);
+
+    let out = run_in_env(
+        None,
+        &["-rv", dir.to_string_lossy().as_ref()],
+        Some("n\n"),
+        &[("RRM_TEST_TTY", "1")],
+    );
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    assert!(
+        out.stderr_has("remove write-protected regular file"),
+        "{}",
+        out.stderr
+    );
+    assert!(ro.exists(), "拒绝后只读文件应保留");
+    assert!(!sb.exists("d/a.txt"), "其余文件仍被并行预删");
+    assert!(out.stdout.contains("a.txt") || out.stdout.contains("removed"));
 }

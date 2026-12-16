@@ -469,6 +469,8 @@ struct Execution {
     direct_delete: bool,
     /// 递归树可走并行引擎（否则顺序遍历以便逐项询问/输出）。
     tree_parallel: bool,
+    /// 并行遇到只读项时交回顺序引擎逐项询问（TTY 且未加 `-f`）。
+    handoff_on_readonly: bool,
 }
 
 impl Execution {
@@ -486,7 +488,10 @@ impl Execution {
             direct_delete: options.interactive == Interactive::Never
                 && (options.force || !tty)
                 && !has_batch,
-            tree_parallel: options.interactive != Interactive::Always && (options.force || !tty),
+            tree_parallel: options.interactive != Interactive::Always,
+            handoff_on_readonly: options.interactive != Interactive::Always
+                && !options.force
+                && tty,
         }
     }
 
@@ -497,6 +502,7 @@ impl Execution {
             quiet: options.quiet,
             nice: options.nice,
             verbose,
+            handoff_on_readonly: self.handoff_on_readonly,
         }
     }
 }
@@ -735,6 +741,26 @@ fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options, exec: &Executio
             }
             let _ = out.flush();
         }
+        if report.cancelled {
+            return 130;
+        }
+        if report.handoff {
+            // 并行预删遇到第一个只读项：剩余部分交给顺序引擎逐项询问；
+            // 并行阶段的 failed 丢弃（顺序引擎会重新遇到并只报告一次）。
+            let mut reporter = Reporter {
+                map,
+                options,
+                failed: false,
+                out: io::BufWriter::new(io::stdout().lock()),
+            };
+            let cancelled = purge::remove_tree_seq(path, options.one_file_system, &mut reporter);
+            let _ = reporter.out.flush();
+            return if cancelled {
+                130
+            } else {
+                u8::from(reporter.failed)
+            };
+        }
         for (failed, error) in &report.failed {
             eprintln!(
                 "{}: cannot remove {}: {}",
@@ -742,9 +768,6 @@ fn remove_dir_tree(map: &Mapped, path: &Path, options: &Options, exec: &Executio
                 quote(&map.show(failed)),
                 reason(error)
             );
-        }
-        if report.cancelled {
-            return 130;
         }
         return u8::from(!report.failed.is_empty());
     }
@@ -799,7 +822,7 @@ impl Sink for Reporter<'_> {
         self.options.interactive != Interactive::Always
             || ask(&format!(
                 "descend into directory {}? ",
-                quote(&self.map.show(&win::plain(path)))
+                quote(&self.map.show(path))
             ))
     }
 
@@ -812,17 +835,17 @@ impl Sink for Reporter<'_> {
         if !needs_prompt {
             return true;
         }
-        allow(self.map, kind, &win::plain(path), attrs, self.options)
+        allow(self.map, kind, path, attrs, self.options)
     }
 
     fn removed(&mut self, kind: ItemKind, path: &Path) {
         if self.options.verbose {
-            write_removed(&mut self.out, self.map, kind, &win::plain(path));
+            write_removed(&mut self.out, self.map, kind, path);
         }
     }
 
     fn failed(&mut self, path: &Path, error: &io::Error) {
-        report(self.map, &win::plain(path), error);
+        report(self.map, path, error);
         self.failed = true;
     }
 }
@@ -862,7 +885,13 @@ fn allow(map: &Mapped, kind: ItemKind, path: &Path, attrs: u32, options: &Option
 /// stdin 是不是终端。只读文件的询问以此为准，脚本里不会卡在提示上。
 fn stdin_is_terminal() -> bool {
     static TTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TTY.get_or_init(|| std::io::stdin().is_terminal())
+    *TTY.get_or_init(|| {
+        // 测试用：管道 stdin 下模拟交互终端（仅集成测试/探针使用）。
+        if std::env::var_os("RRM_TEST_TTY").is_some_and(|v| v == "1") {
+            return true;
+        }
+        std::io::stdin().is_terminal()
+    })
 }
 
 fn write_removed<W: io::Write>(out: &mut W, map: &Mapped, kind: ItemKind, path: &Path) {
@@ -1168,13 +1197,15 @@ mod tests {
         let exec = Execution::from_conditions(&options, false, false);
         assert!(!exec.fast_batch && exec.direct_delete && exec.tree_parallel);
 
-        // TTY 且无 -f：需要询问 → 批处理/单句柄删除关闭，树走顺序引擎。
+        // TTY 且无 -f：批处理/单句柄删除关闭；树先并行，遇只读项再交回顺序引擎。
         options.verbose = false;
         let exec = Execution::from_conditions(&options, false, true);
-        assert!(!exec.fast_batch && !exec.direct_delete && !exec.tree_parallel);
+        assert!(!exec.fast_batch && !exec.direct_delete);
+        assert!(exec.tree_parallel && exec.handoff_on_readonly);
         options.force = true;
         let exec = Execution::from_conditions(&options, false, true);
         assert!(exec.fast_batch && exec.direct_delete && exec.tree_parallel);
+        assert!(!exec.handoff_on_readonly);
 
         // -i always 关闭所有跳过询问的路径；--recycle 批处理关闭。
         options.interactive = Interactive::Always;

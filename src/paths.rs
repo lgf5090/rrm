@@ -44,12 +44,17 @@ pub struct Mapped {
     pub display: String,
     /// `path` 的绝对形式，构造时算一次：`show()` 不再每行重新 `absolute()`。
     base: PathBuf,
+    /// `base` 的 `\\?\` 形式：顺序/并行遍历树的路径都是 verbatim，直接按它匹配，免去每行 `plain()` 分配。
+    verbatim_base: PathBuf,
 }
 
 impl Mapped {
     /// `path` 属于这个操作数时，按用户给的写法打印。
     pub fn show(&self, path: &Path) -> String {
-        match path.strip_prefix(self.base()) {
+        let relative = path
+            .strip_prefix(self.base())
+            .or_else(|_| path.strip_prefix(&self.verbatim_base));
+        match relative {
             // 操作数本身：原样回显（`rm -v a.txt` 打的是 `a.txt`，不是绝对路径）。
             Ok(rest) if rest.as_os_str().is_empty() => self.display.clone(),
             Ok(rest) => {
@@ -113,12 +118,14 @@ fn to_msys(text: &str) -> String {
 
 fn mapped_from(path: PathBuf, flavor: Flavor, original: &OsStr, display: &str) -> Mapped {
     let base = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+    let verbatim_base = crate::win::verbatim_absolute(&base);
     Mapped {
         path,
         flavor,
         original: original.to_os_string(),
         display: display.to_owned(),
         base,
+        verbatim_base,
     }
 }
 
@@ -413,6 +420,10 @@ mod tests {
             r"C:\dir\sub\f.txt"
         );
         assert_eq!(windows.show(Path::new(r"C:\dir")), r"C:\dir");
+        assert_eq!(
+            windows.show(Path::new(r"\\?\C:\dir\sub\f.txt")),
+            r"C:\dir\sub\f.txt"
+        );
     }
 
     #[test]

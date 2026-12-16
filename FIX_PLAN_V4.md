@@ -74,7 +74,7 @@
   - 验证：`rm_basic` 30 passed（新增批量 64 操作数与批量中锁定文件报错/其余删除用例）；全量 `cargo test` **177 passed**；clippy/fmt/probe 干净。
 - [x] **T2.6 FN-9 错误文案与空操作数（高频部分）**：
   - `reason()` 增加 2/3/303、5/1920、19、32/33、123、145、206、267 映射；未映射错误去掉 `(os error N)` 后缀；空操作数输出 `No such file or directory`（`-f` 仍静默）。
-  - 未做（记录为 T4.6）：路径映射/回收站其余中文提示统一英文（可选 `RRM_LANG`）；多根批次错误按根序而非路径排序。
+  - 后续（T4.6 已补）：路径映射/回收站原因默认英文、`RRM_LANG=zh` 回退；多根批次错误按操作数顺序。
   - 验证：`rm_engine` 锁定文件用例断言 `Device or resource busy` 且无 `(os error`；`rm_basic` 28、`--bin rrm` 55 passed；clippy 干净。
 
 ### 阶段 P2：慢路径与回收站
@@ -82,7 +82,7 @@
 - [x] **T3.1 PF-5 `-v`/TTY 慢路径（阶段性）**：
   - 实现并行 `-v`：`Plan.verbose` 开启后并行引擎记录每个成功删除的条目（普通文件按分片批量记入，链接/目录各自记入），`Report.verbose` 汇总后由 `main` 统一用 `map.show`/`write_removed` 输出；`remove_dir_tree` 的 fast 条件不再排除 `-v`（仍需无需询问：非交互，或 `-f`，或 stdin 非 TTY）。
   - 输出行为：行集合正确、顺序为完成顺序（不保证 GNU DFS 顺序），已写入 README；原顺序 `-v` 仍用于 TTY 无 `-f` 的只读询问路径。
-  - 未做（记录为 T4.9）：TTY 无 `-f` 的只读交接（先并行、遇只读再交回顺序询问）；顺序路径逐条显示分配的进一步优化。未重跑整套基准。
+  - 后续（T4.9 已补）：TTY 无 `-f` 并行→只读交接；顺序路径显示复用 `Mapped::verbatim_base` 不再逐条 `plain()` 分配。
   - 验证：`rm_basic` 28、`rm_paths` 14、`rm_diff_gitbash` 23、`--bin rrm` 55 passed；clippy 干净。
 - [x] **T3.2 PF-6 + FN-5 `tree_size` 只读/栈式/复用缓冲（+并行如可行）**：
   - 新增 `Dir::open_child_dir_readonly`（`FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE`，无 DELETE，不带备份意图）。
@@ -125,7 +125,10 @@
   - `tree_size_with_threads` 改为工作队列并行遍历（默认核数上限 8，`-j` 透传到 `Batch::new`；`-j 1` 走原单线程路径）；句柄仍按“父目录 + 名字”弹出时只读打开，句柄数随深度受控；limit/取消/失败提前停止并唤醒所有等待线程。
   - 验证：`--bin rrm` 63 passed（新增并行/单线程一致与 limit 提前返回测试；`RRM_TEST_ACL=1` 下新增只读子目录 ACL 仍能统计测试通过）；`rm_basic` 30、`rm_links` 8 passed；clippy/fmt 干净。
 - [-] **T4.8 ENG-1 进阶**：延后。已落严格退出码、3 trials、MAD/min、子进程 CPU、dirs 语料与 cmd 基线；A/B 交替、更多语料、Defender/负载与 `RRM_STATS` 需较长基准会话，本轮未跑整套基准。
-- [-] **T4.9 PF-5 剩余**：延后。已实现并行 `-v`（行集合等价、完成顺序输出）；TTY 无 `-f` 的并行→只读交接涉及提示顺序/退出码竞态，需专门 ConPTY/差分测试，避免未验证改动破坏交互语义。
+- [x] **T4.9 PF-5 剩余**：
+  - `Execution` 拆分 `tree_parallel` 与 `handoff_on_readonly`；`Plan.handoff_on_readonly`、`Report.handoff`；`Walk` 遇只读文件/链接置 handoff（`AtomicBool` + 唤醒等待线程），`next`/`empty`/`remove`/`done` 停止领取与删除；`remove_trees` 传播 handoff；`remove_dir_tree` 收到 handoff 后保留已打印的 `-v`，丢弃并行失败，对同一根调用顺序引擎重跑剩余部分。
+  - 顺序路径显示优化：`Mapped` 缓存 `verbatim_base`，`show()` 直接匹配 `\\?\` 子树，`Reporter` 不再逐条 `win::plain()` 分配临时 `PathBuf`。
+  - 验证：新增 `RRM_TEST_TTY=1` 模拟终端的三组集成用例（只读提示后删除、无只读零提示、拒绝只读保留 + `-rv` 仍列出已删项）；`rm_interactive` 21 passed；`--bin rrm` 63、`rm_basic` 30、`rm_paths` 15 passed；clippy/fmt 干净。
 
 ## 2. 决策与验证记录
 
@@ -139,4 +142,5 @@
 | 2026-12-16 | T2.5 | 顶层文件/链接操作数批量并行（256 窗口，并行判型+删除，混合窗口回退逐项）；2,000 同目录文件操作数 `rrm -f` 4,225→2,317 ms（1.82×）；新增批量/锁定文件用例。 |
 | 2026-12-16 | T4.6 | `RRM_LANG` 英文默认/中文回退；路径映射与回收站原因统一；多根错误按最长归属操作数下标再路径排序；新增 `RRM_LANG=zh` 与双锁定根顺序测试。 |
 | 2026-12-16 | T4.7 | `Dir::for_each_entry` 回调枚举不物化文件名字；`tree_size_with_threads` 并行工作队列 + limit/取消提前停止，`Batch::new` 透传 `-j`；ACL 测试 `RRM_TEST_ACL=1` 实测通过；`--bin rrm` 63 passed。 |
+| 2026-12-16 | T4.9 | TTY 无 `-f` 先并行遇只读项 handoff 顺序询问；`Mapped::verbatim_base` 免逐条 plain 分配；新增 3 个 TTY 模拟集成测试，`rm_interactive` 21 passed。 |
 | 2026-12-16 | 最终 | 全量 `cargo test` **177 passed**（61+30+23+9+13+18+8+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |

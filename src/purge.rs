@@ -13,7 +13,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,9 @@ pub struct Plan {
     pub nice: bool,
     /// 并行模式下记录每个成功删除的条目，供 `-v` 在结束后输出。
     pub verbose: bool,
+    /// 并行遇到第一个只读项时停止并返回 `Report.handoff`，
+    /// 由调用方用顺序引擎重新遍历剩余部分（TTY 无 `-f` 的只读询问）。
+    pub handoff_on_readonly: bool,
 }
 
 #[derive(Default)]
@@ -76,6 +79,8 @@ pub struct Report {
     pub cancelled: bool,
     /// `verbose` 模式下的已删除条目（已去 `\\?\` 前缀，目录标记为 true）。
     pub verbose: Vec<(PathBuf, bool)>,
+    /// 并行引擎因遇到只读项而交回顺序引擎；调用方应忽略本次 failed 并重跑顺序引擎。
+    pub handoff: bool,
 }
 
 /// 顺序遍历时的回调：询问、`-v` 输出、错误上报。路径都是绝对路径。
@@ -252,6 +257,8 @@ struct Walk<'a> {
     pace: &'a Pace,
     most: usize,
     verbose: bool,
+    handoff_on_readonly: bool,
+    handoff: AtomicBool,
     log: &'a Mutex<Vec<(PathBuf, bool)>>,
 }
 
@@ -329,8 +336,9 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
         report.bytes += part.bytes;
         report.failed.append(&mut part.failed);
         report.verbose.append(&mut part.verbose);
-        if part.cancelled {
-            report.cancelled = true;
+        report.handoff |= part.handoff;
+        if part.cancelled || part.handoff {
+            report.cancelled |= part.cancelled;
             break;
         }
     }
@@ -415,6 +423,8 @@ fn remove_trees_group(
         pace: &pace,
         most: plan.threads.clamp(1, 32),
         verbose: plan.verbose,
+        handoff_on_readonly: plan.handoff_on_readonly,
+        handoff: AtomicBool::new(false),
         log: &log,
     };
 
@@ -445,9 +455,11 @@ fn remove_trees_group(
         let _ = std::io::stderr().flush();
     }
 
+    let handoff = walk.handoff.load(Ordering::Relaxed);
     let queue = walk.queue.into_inner().unwrap();
     report.failed.extend(queue.failed);
     report.cancelled = queue.cancelled;
+    report.handoff = handoff;
     report.removed = progress.removed.load(Ordering::Relaxed);
     report.bytes = progress.bytes.load(Ordering::Relaxed);
     report.verbose = std::mem::take(&mut *log.lock().unwrap());
@@ -496,7 +508,7 @@ impl Walk<'_> {
     fn next(&self, who: Who) -> Option<Task> {
         let mut queue = self.queue.lock().unwrap();
         loop {
-            if queue.cancelled {
+            if queue.cancelled || self.handoff.load(Ordering::Relaxed) {
                 return None;
             }
             let task = if queue.active >= queue.allowed {
@@ -533,7 +545,7 @@ impl Walk<'_> {
 
     /// 列出文件夹 `node`，删掉里面的文件（太多就分片），把子文件夹排进队列。
     fn empty(&self, node: usize) -> usize {
-        if self.is_cancelled() {
+        if self.is_cancelled() || self.handoff.load(Ordering::Relaxed) {
             return 0;
         }
         let (path, name, parent_dir, opened) = {
@@ -630,7 +642,7 @@ impl Walk<'_> {
         let mut failed = false;
         let mut logged_links = Vec::new();
         for child in &links {
-            if self.is_cancelled() {
+            if self.is_cancelled() || self.handoff.load(Ordering::Relaxed) {
                 break;
             }
             // --one-file-system 只跳过挂到其他卷的目录挂载点；同卷 junction / 目录符号链接
@@ -649,6 +661,11 @@ impl Walk<'_> {
                     continue;
                 }
             }
+            if self.handoff_on_readonly && child.attrs & win::ATTR_READONLY != 0 {
+                self.request_handoff();
+                failed = true;
+                break;
+            }
             match dir.remove_dir_link(&child.name) {
                 Ok(()) => {
                     self.progress.add(1, 0);
@@ -666,6 +683,10 @@ impl Walk<'_> {
         }
         if !logged_links.is_empty() {
             self.log.lock().unwrap().extend(logged_links);
+        }
+        if self.handoff.load(Ordering::Relaxed) {
+            // 交给顺序引擎重新遍历；不要继续删剩余项或删祖先目录。
+            return 0;
         }
         let mut shares = Vec::new();
         if files.len() < self.parallel_min {
@@ -737,6 +758,18 @@ impl Walk<'_> {
             if self.is_cancelled() {
                 break;
             }
+            if self.handoff.load(Ordering::Relaxed) {
+                failed = true;
+                break;
+            }
+            if self.handoff_on_readonly
+                && child.kind == Kind::File
+                && child.attrs & win::ATTR_READONLY != 0
+            {
+                self.request_handoff();
+                failed = true;
+                break;
+            }
             // 递归删除只走句柄 + 相对名，不再退回完整路径（防止祖先被换成链接时跟随）。
             let result = dir.remove_file(&child.name);
             match result {
@@ -770,6 +803,9 @@ impl Walk<'_> {
     /// 文件夹 `node` 里又少了一个待处理项；最后一个处理完的人用句柄删掉它，再往上交给父文件夹。
     fn done(&self, mut node: usize, mut failed: bool) {
         loop {
+            if self.handoff.load(Ordering::Relaxed) {
+                return;
+            }
             let mut queue = self.queue.lock().unwrap();
             if queue.cancelled {
                 return;
@@ -833,6 +869,14 @@ impl Walk<'_> {
             }
             let Some(parent) = parent else { return };
             node = parent;
+        }
+    }
+
+    fn request_handoff(&self) {
+        if !self.handoff.swap(true, Ordering::Relaxed) {
+            let queue = self.queue.lock().unwrap();
+            drop(queue);
+            self.changed.notify_all();
         }
     }
 
