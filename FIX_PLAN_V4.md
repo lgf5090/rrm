@@ -108,7 +108,8 @@
   - 本轮选择文档化边界：README 安全护栏新增“祖先路径仍按普通 Win32 路径解析，提权/共享目录需限制父目录 ACL”的威胁模型说明；完整句柄链/提权最终路径比对未实现（保留为后续加固）。
 - [~] **T4.3 结构性/实验项（PF-7、PF-8、PF-9、SEC-8）**：
   - [x] **PF-7 Node 懒路径 + 槽位复用**：`Node.path` 只根节点保存，子节点存 `parent + Arc<[u16]> name`，报错/`-v` 时沿父链重建路径；`Queue.free` 复用已完成节点槽位；`Child.name` 改 `Arc<[u16]>` 共享同名；新增深层锁定文件错误路径断言。
-  - [ ] **PF-8 调速对照**：待补。
+  - [x] **PF-8 调速对照**：新增 `RRM_PACE=fixed`（关闭自适应、固定用 `-j` 上限，仅实验/基准用）；`paced()` 在 fixed 下不记录调速窗口；新增集成用例验证 fixed 模式输出无 pace 窗。
+    - 对照实验（本机 NVMe，`dirs` 1000 目录×2 文件，每轮新建语料并交替 A/B）：默认 8 线程上限下 `fixed` 中位 4,014.0 ms vs adaptive 4,255.4 ms（−5.7%，各轮 3,627/3,853/4,175/5,328 vs 4,338/4,173/4,141/5,840，噪声大）；`-j 4` 下 fixed 4,059.0 vs adaptive 4,144.5 ms（−2.1%，within noise）。结论：按验收口径 fixed 4 档未稳定快过 5%，默认仍保持自适应冷启动；保留 `RRM_PACE=fixed` 供后续受控对照。
   - [ ] **PF-9 流式枚举**：待补。
   - [ ] **SEC-8 备份语义**：待补。
 - [x] **T4.4 FN-4 后半：`mount_target_volume` 长路径/verbatim 查询**：
@@ -152,4 +153,5 @@
 | 2026-12-16 | T4.9 | TTY 无 `-f` 先并行遇只读项 handoff 顺序询问；`Mapped::verbatim_base` 免逐条 plain 分配；新增 3 个 TTY 模拟集成测试，`rm_interactive` 21 passed。 |
 | 2026-12-16 | T4.8 | `RRM_STATS=1` 原子计数/调速窗口；bench `--ab-exe` A/B 交替、`--stats`/`--only`、node_modules/deep/operands/门控 recycle 语料、Defender/电源/负载元数据；冒烟通过。 |
 | 2026-12-16 | PF-7 | Node 仅根保存路径、子节点按父链懒重建；节点完成回收槽位复用；Child.name 改 Arc 共享；深层错误路径重建测试通过。 |
+| 2026-12-16 | PF-8 | 新增 `RRM_PACE=fixed` 调速对照开关；dirs 1000×2 交替实验：fixed8 −5.7%、fixed4 −2.1%（高噪声），未达 >5% 稳定阈值，保持默认自适应。 |
 | 2026-12-16 | 最终 | 全量 `cargo test` **177 passed**（61+30+23+9+13+18+8+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |

@@ -255,6 +255,8 @@ impl Queue {
 
 /// 一次操作里跨文件夹保留的并发结论。
 struct Pace {
+    /// `RRM_PACE=fixed`：固定用线程上限，不做自适应调速（仅实验/基准对照用）。
+    fixed: bool,
     /// 已完成的删除计数（原子，无锁快路径）；每 32 次才检查一次时间。
     ops: AtomicU32,
     /// 下一次允许评估的最小 ops 计数（评估后设为 n + WINDOW）。
@@ -262,9 +264,18 @@ struct Pace {
     timing: Mutex<Timing>,
 }
 
+fn fixed_pace_requested() -> bool {
+    std::env::var("RRM_PACE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("fixed"))
+}
+
+fn initial_allowed(fixed: bool, most: usize) -> usize {
+    if fixed { most } else { 1 }
+}
+
 impl Pace {
     fn new() -> Self {
         Self {
+            fixed: fixed_pace_requested(),
             ops: AtomicU32::new(0),
             next_eval: AtomicU32::new(0),
             timing: Mutex::new(Timing {
@@ -456,12 +467,13 @@ fn remove_trees_group(
         });
 
     let pace = Pace::new();
+    let most = plan.threads.clamp(1, 32);
     let log = Mutex::new(Vec::new());
     let walk = Walk {
         queue: Mutex::new(Queue {
             nodes,
             folders,
-            allowed: 1,
+            allowed: initial_allowed(pace.fixed, most),
             ..Queue::default()
         }),
         changed: Condvar::new(),
@@ -471,7 +483,7 @@ fn remove_trees_group(
         one_file_system: plan.one_file_system,
         root_volume,
         pace: &pace,
-        most: plan.threads.clamp(1, 32),
+        most,
         verbose: plan.verbose,
         handoff_on_readonly: plan.handoff_on_readonly,
         handoff: AtomicBool::new(false),
@@ -968,6 +980,9 @@ impl Walk<'_> {
 
     /// 一次删除成功之后：每 32 次才做一次时间检查，超过 250 ms 且到点才评估。
     fn paced(&self) {
+        if self.pace.fixed {
+            return;
+        }
         let n = self.pace.ops.fetch_add(1, Ordering::Relaxed) + 1;
         if !n.is_multiple_of(32) {
             return;
@@ -1444,6 +1459,13 @@ mod tests {
         let mut timing = Timing::default();
         assert_eq!(window(&mut timing, 1, 100.0, Duration::from_millis(10)), 2);
         assert_eq!(window(&mut timing, 2, 210.0, Duration::from_millis(9)), 4);
+    }
+
+    #[test]
+    fn fixed_pace_starts_at_full_concurrency() {
+        assert_eq!(initial_allowed(true, 8), 8);
+        assert_eq!(initial_allowed(false, 8), 1);
+        assert_eq!(initial_allowed(true, 1), 1);
     }
 
     #[test]

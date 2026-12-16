@@ -213,3 +213,18 @@ fn lazy_nodes_rebuild_deep_error_paths() {
     assert_eq!(out.status, 1, "{}", out.stderr);
     assert!(out.stderr_has("a\\b\\c\\locked.txt"), "{}", out.stderr);
 }
+
+#[test]
+fn fixed_pace_env_runs_without_adaptive_pace_windows() {
+    let sb = Sandbox::new("pace-fixed");
+    sb.file("d/a.txt", "x");
+    sb.file("d/b.txt", "y");
+    let out = common::run_env(
+        &["-rf", sb.path("d").to_string_lossy().as_ref()],
+        &[("RRM_PACE", "fixed"), ("RRM_STATS", "1")],
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(out.stderr_has("rrm stats:"), "{}", out.stderr);
+    assert!(!out.stderr_has("rrm stats: pace"), "{}", out.stderr);
+    assert!(!sb.exists("d"));
+}

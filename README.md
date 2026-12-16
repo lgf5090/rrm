@@ -270,6 +270,7 @@ RRM_STATS=1 target/release/rrm.exe -rf some_dir
 让当前构建与旧二进制在同一次运行里 A/B 交替（输出 `delta_pct`），`--stats` 把
 `RRM_STATS=1` 计数器写入结果 JSON（`open_full/open_rel/list_calls/set_disp/fallback_path/
 notfound/delete_pending/handoff` 与调速窗口 `pace t_ms=... allowed=... active=...`）。
+设置 `RRM_PACE=fixed` 可关闭自适应调速、固定使用 `-j` 上限，作为对照实验用。
 
 ## 许可
 
