@@ -2,6 +2,7 @@
 //! 删除引擎与“快速回收站”移植自 Arke（AGPL-3.0-only）。
 
 mod cli;
+mod lang;
 mod paths;
 mod purge;
 mod recycle;
@@ -221,7 +222,14 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
             }
             let plan = exec.plan(options, false);
             let report = purge::remove_trees(&roots, &plan);
-            for (failed, error) in &report.failed {
+            let mut failures: Vec<&(PathBuf, io::Error)> = report.failed.iter().collect();
+            // 多个根操作数时按操作数顺序（再按路径）输出错误，避免按路径排序打乱根序。
+            failures.sort_by(|(a, _), (b, _)| {
+                operand_index_for_failed(&mapped, a)
+                    .cmp(&operand_index_for_failed(&mapped, b))
+                    .then_with(|| a.cmp(b))
+            });
+            for (failed, error) in failures {
                 // 归属于哪个根操作数，就按那个操作数的写法回显；重叠根取匹配最长者。
                 let shown = map_for_failed(&mapped, failed).map(|entry| entry.show(failed));
                 match shown {
@@ -438,12 +446,19 @@ fn run_parallel<T: Send, R: Send>(
     })
 }
 
-/// 把并行引擎的失败路径归属到最具体的操作数（重叠根时不会归到更短的父根）。
-fn map_for_failed<'a>(mapped: &'a [Mapped], failed: &Path) -> Option<&'a Mapped> {
+/// 把并行引擎的失败路径归属到最具体的操作数下标（重叠根时不会归到更短的父根）。
+fn operand_index_for_failed(mapped: &[Mapped], failed: &Path) -> Option<usize> {
     mapped
         .iter()
-        .filter(|entry| failed.starts_with(entry.base()))
-        .max_by_key(|entry| entry.base().as_os_str().len())
+        .enumerate()
+        .filter(|(_, entry)| failed.starts_with(entry.base()))
+        .max_by_key(|(_, entry)| entry.base().as_os_str().len())
+        .map(|(index, _)| index)
+}
+
+/// 失败路径对应的操作数（显示风格来源）。
+fn map_for_failed<'a>(mapped: &'a [Mapped], failed: &Path) -> Option<&'a Mapped> {
+    operand_index_for_failed(mapped, failed).map(|index| &mapped[index])
 }
 
 /// 一次运行里由选项推导出的执行策略：`fast` 批次、单句柄删除与 `Plan` 构造只在这里决定。

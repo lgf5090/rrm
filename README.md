@@ -125,6 +125,8 @@ rrm: it is dangerous to operate recursively on 'C:\'
 常见的 Win32 错误会翻译成 rm 的措辞（`No such file or directory`、`Permission denied`、
 `Device or resource busy`、`Directory not empty`、`File name too long`、`Not a directory` 等），
 其余保留系统原文并去掉 Rust 的 `(os error N)` 后缀。
+路径映射与回收站失败原因默认输出英文（便于和 `rm` 对比及脚本处理）；设置环境变量
+`RRM_LANG=zh`（或 `zh-CN` 等）可切回中文文案。
 输出里的名字若含控制字符、单引号或 Unicode 格式字符（bidi 覆盖/隔离、零宽、行分隔符等），
 会转义成 `$'...'` 形式（如 `$'a\nb'`、`$'a\xe2\x80\xaeb'`），避免终端注入/欺骗；
 普通名字仍是 `'name'`。错误与提示前缀取 `argv[0]` 的文件名（把程序改名为 `rm.exe` 时显示 `rm:`）。

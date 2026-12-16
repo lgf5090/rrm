@@ -116,7 +116,10 @@
   - 目录批次前瞻遇到非目录时释放预留句柄（避免跨批次持有句柄干扰重叠删除），轮到该操作数时按原路径删除；`-f` 下判型后条目已被父目录批次删掉（`NotFound`）静默成功；`-i always` / 询问 / `--recycle` 条件保持原语义。
   - 静态计数：`rrm -rf file` 2→1 CREATE；目录批次后文件 3→2；目录操作数仍为 2（判型 + 引擎打开）。
   - 验证：全量 `cargo test` **171 passed**（58+28+23+9+13+18+7+14+1；新增 `execution_policy_centralizes_parallel_and_direct_delete_conditions`、`classification_refuses_dot_and_reports_missing_paths_once`、`force_ignores_a_file_operand_already_removed_with_its_parent_dir`）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 通过。
-- [-] **T4.6 FN-9 其余文案**：延后。高频 Win32 码/锁文件/空操作数与 `(os error N)` 已修；剩余路径映射/回收站中文提示与多根错误排序属低优先级文案统一。
+- [x] **T4.6 FN-9 其余文案**：
+  - 新增 `src/lang.rs`：路径映射与回收站失败原因默认英文（rm 风格），`RRM_LANG=zh`/`zh-CN`/`zh_CN` 切回中文；verbose 失败输出已统一 `prog()`+`quote()`。
+  - 多根并行批次错误先按操作数归属下标（最长前缀）排序、再按路径，修正原来纯路径排序打乱操作数顺序；`map_for_failed` 复用同一归属函数。
+  - 验证：`rm_paths` 15 passed（新增英文默认与 `RRM_LANG=zh` 测试）；`rm_basic` 30、`rm_engine` 10 passed（新增两锁定根错误按 b→a 操作数顺序输出用例）；`--bin rrm` 61 passed；clippy/fmt 干净。
 - [-] **T4.7 PF-6 进阶**：延后。已完成只读打开、懒打开栈、线程本地枚举缓冲与 sid 复用；并行 `tree_size`/size-only 迭代器需要额外并发设计与 ACL 实测环境，未在无真实回收站 ACL 条件下盲改。
 - [-] **T4.8 ENG-1 进阶**：延后。已落严格退出码、3 trials、MAD/min、子进程 CPU、dirs 语料与 cmd 基线；A/B 交替、更多语料、Defender/负载与 `RRM_STATS` 需较长基准会话，本轮未跑整套基准。
 - [-] **T4.9 PF-5 剩余**：延后。已实现并行 `-v`（行集合等价、完成顺序输出）；TTY 无 `-f` 的并行→只读交接涉及提示顺序/退出码竞态，需专门 ConPTY/差分测试，避免未验证改动破坏交互语义。
@@ -131,4 +134,5 @@
 | 2026-12-16 | T4.4 | 实测 `GetVolumeNameForVolumeMountPointW` 对同卷目录 junction 返回 87；改为 `FSCTL_GET_REPARSE_POINT` 解析 SubstituteName（实测 MountPoint 缓冲 PathBuffer 偏移 16、无 Flags 字段），同卷 junction 解析出当前卷、跨卷/未知 fail-closed。 |
 | 2026-12-16 | T4.5 | Target 单入口重构完成：分类一次缓存、执行只消费 Target；批次边界释放 Entry 句柄避免重叠目录冲突，`-f` 下判型后 NotFound 静默；全量 **171 passed**。 |
 | 2026-12-16 | T2.5 | 顶层文件/链接操作数批量并行（256 窗口，并行判型+删除，混合窗口回退逐项）；2,000 同目录文件操作数 `rrm -f` 4,225→2,317 ms（1.82×）；新增批量/锁定文件用例。 |
+| 2026-12-16 | T4.6 | `RRM_LANG` 英文默认/中文回退；路径映射与回收站原因统一；多根错误按最长归属操作数下标再路径排序；新增 `RRM_LANG=zh` 与双锁定根顺序测试。 |
 | 2026-12-16 | 最终 | 全量 `cargo test` **177 passed**（61+30+23+9+13+18+8+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |

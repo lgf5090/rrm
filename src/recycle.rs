@@ -72,14 +72,23 @@ impl Batch {
     /// 成功返回（文件数，字节数）。
     pub fn recycle(&mut self, path: &Path) -> Result<(u64, u64), String> {
         let Some(sid) = self.sid.as_deref() else {
-            return Err("读不到当前用户的 SID".to_owned());
+            return Err(crate::lang::pick(
+                "cannot read the current user's SID",
+                "读不到当前用户的 SID",
+            ));
         };
         if !self.policy {
-            return Err("组策略禁止把文件移入回收站".to_owned());
+            return Err(crate::lang::pick(
+                "group policy disables moving files to the Recycle Bin",
+                "组策略禁止把文件移入回收站",
+            ));
         }
         let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
         let Some(root) = win::drive_root(&absolute) else {
-            return Err("不是带盘符的本地路径".to_owned());
+            return Err(crate::lang::pick(
+                "not a local drive-letter path",
+                "不是带盘符的本地路径",
+            ));
         };
         if !self.volumes.contains_key(&root) {
             let volume = check_volume(&root, sid, &mut self.layouts);
@@ -88,12 +97,17 @@ impl Batch {
         let drive = match self.volumes.get_mut(&root) {
             Some(Volume::Ready(drive)) => drive,
             Some(Volume::No(why)) => return Err(why.clone()),
-            None => return Err("内部错误".to_owned()),
+            None => {
+                return Err(crate::lang::pick("internal error", "内部错误"));
+            }
         };
         let verbatim = win::verbatim(&absolute).map_err(|e| e.to_string())?;
         let (attrs, tag) = win::attribute_tag(&verbatim).map_err(|e| e.to_string())?;
         if win::is_link_tag(attrs, tag) || win::is_cloud_tag(tag) {
-            return Err("链接或云占位符，交给资源管理器".to_owned());
+            return Err(crate::lang::pick(
+                "link or cloud placeholder; leaving it to Explorer",
+                "链接或云占位符，交给资源管理器",
+            ));
         }
         let is_dir = win::is_dir(attrs);
         // 记录里要写文件夹的总大小；只看目录列表，不打开文件。超过容量上限即提前收手。
@@ -101,7 +115,12 @@ impl Batch {
             .max_mb
             .map(|mb| u64::from(mb).saturating_mul(1024 * 1024));
         let (size, files) = if is_dir {
-            win::tree_size(&verbatim, limit).ok_or_else(|| "子树里有文件夹列不出来".to_owned())?
+            win::tree_size(&verbatim, limit).ok_or_else(|| {
+                crate::lang::pick(
+                    "a subdirectory could not be listed",
+                    "子树里有文件夹列不出来",
+                )
+            })?
         } else {
             let len = fs::symlink_metadata(&verbatim)
                 .map_err(|e| e.to_string())?
@@ -111,10 +130,15 @@ impl Batch {
         if let Some(max_mb) = drive.max_mb {
             let max = u64::from(max_mb).saturating_mul(1024 * 1024);
             if size > max {
-                return Err(format!(
-                    "大于该盘回收站上限（{} MB），Windows 会直接永久删除它；需要的话去掉 --recycle 直接永久删除",
-                    max_mb
-                ));
+                return Err(if crate::lang::zh() {
+                    format!(
+                        "大于该盘回收站上限（{max_mb} MB），Windows 会直接永久删除它；需要的话去掉 --recycle 直接永久删除"
+                    )
+                } else {
+                    format!(
+                        "larger than the Recycle Bin limit for this drive ({max_mb} MB); Windows would permanently delete it (drop --recycle to delete permanently)"
+                    )
+                });
             }
         }
         place(&verbatim, &drive.bin, size, &absolute, self.verbose)?;
@@ -151,18 +175,27 @@ impl Batch {
 
 fn check_volume(root: &Path, sid: &str, layouts: &mut HashMap<PathBuf, bool>) -> Volume {
     if !win::fixed_ntfs(root) {
-        return Volume::No("不是本地固定 NTFS 卷".to_owned());
+        return Volume::No(crate::lang::pick(
+            "not a local fixed NTFS volume",
+            "不是本地固定 NTFS 卷",
+        ));
     }
     let (bin, hold) = match win::own_bin(root, sid) {
         Ok(found) => found,
         Err(why) => return Volume::No(why),
     };
     if !layout_ok(&bin, layouts) {
-        return Volume::No("回收站里已有其他版本的 $I 记录，交给资源管理器更稳妥".to_owned());
+        return Volume::No(crate::lang::pick(
+            "the Recycle Bin contains $I records of another format; leaving it to Explorer",
+            "回收站里已有其他版本的 $I 记录，交给资源管理器更稳妥",
+        ));
     }
     let (max_mb, nuke) = win::bin_settings(root);
     if nuke {
-        return Volume::No("该盘设置了“不移动到回收站”（直接永久删除）".to_owned());
+        return Volume::No(crate::lang::pick(
+            "this drive is set to delete files immediately instead of using the Recycle Bin",
+            "该盘设置了“不移动到回收站”（直接永久删除）",
+        ));
     }
     Volume::Ready(Drive {
         bin,
@@ -222,7 +255,10 @@ fn place(
     let record = encode(VERSION, size, win::now_filetime(), &win::plain(shown));
     for _ in 0..8 {
         let Some((info, item)) = free_names(bin, &ext) else {
-            return Err("回收站里找不到可用的 $R 名字（连续撞名）".to_owned());
+            return Err(crate::lang::pick(
+                "could not allocate a free $R name in the Recycle Bin",
+                "回收站里找不到可用的 $R 名字（连续撞名）",
+            ));
         };
         // 记录必须先完整落盘，然后才可以动条目。
         match fs::OpenOptions::new()
@@ -244,7 +280,10 @@ fn place(
                             crate::quote(&shown.to_string_lossy())
                         );
                     }
-                    return Err("$I 记录没写成功".to_owned());
+                    return Err(crate::lang::pick(
+                        "the $I record was not written",
+                        "$I 记录没写成功",
+                    ));
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -256,7 +295,11 @@ fn place(
                         crate::quote(&shown.to_string_lossy())
                     );
                 }
-                return Err(format!("$I 记录没写成功: {error}"));
+                return Err(if crate::lang::zh() {
+                    format!("$I 记录没写成功: {error}")
+                } else {
+                    format!("the $I record was not written: {error}")
+                });
             }
         }
         if let Err(error) = win::move_no_replace(path, &item) {
@@ -268,7 +311,11 @@ fn place(
                     crate::quote(&shown.to_string_lossy())
                 );
             }
-            return Err(format!("改名到回收站失败（文件可能正被占用）: {error}"));
+            return Err(if crate::lang::zh() {
+                format!("改名到回收站失败（文件可能正被占用）: {error}")
+            } else {
+                format!("rename into the Recycle Bin failed (file may be in use): {error}")
+            });
         }
         return Ok(item);
     }
@@ -279,7 +326,10 @@ fn place(
             crate::quote(&shown.to_string_lossy())
         );
     }
-    Err("回收站里 $I 名字连续撞名（8 次），未移动文件".to_owned())
+    Err(crate::lang::pick(
+        "$I name kept colliding (8 attempts); nothing was moved",
+        "回收站里 $I 名字连续撞名（8 次），未移动文件",
+    ))
 }
 
 /// 条目名里从最后一个点开始的部分（与 Windows 一致；`.gitignore` 整个保留）。

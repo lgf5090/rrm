@@ -158,3 +158,41 @@ fn force_ignores_a_file_operand_already_removed_with_its_parent_dir() {
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert!(!sb.exists("d"));
 }
+
+#[test]
+fn multi_root_batch_errors_follow_operand_order() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let sb = Sandbox::new("multi-root-error-order");
+    sb.file("b/locked.txt", "x");
+    sb.file("a/locked.txt", "x");
+    let b = sb.path("b");
+    let a = sb.path("a");
+    let lock_b = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(b.join("locked.txt"))
+        .unwrap();
+    let lock_a = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(a.join("locked.txt"))
+        .unwrap();
+    let out = run_with_timeout(
+        &[
+            "-rf",
+            b.to_string_lossy().as_ref(),
+            a.to_string_lossy().as_ref(),
+        ],
+        60,
+    );
+    drop(lock_a);
+    drop(lock_b);
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    let pos_b = out.stderr.find("b\\locked.txt").expect("b error");
+    let pos_a = out.stderr.find("a\\locked.txt").expect("a error");
+    assert!(
+        pos_b < pos_a,
+        "错误应按操作数顺序（b 在 a 前）: {}",
+        out.stderr
+    );
+}

@@ -45,7 +45,7 @@ fn mapping_errors_mention_the_operand_once() {
     let out = run(&["/definitely/not/here"], None);
     assert_eq!(out.status, 1);
     assert!(
-        out.stderr_has("cannot remove '/definitely/not/here': 无法映射到 Windows 路径"),
+        out.stderr_has("cannot remove '/definitely/not/here': cannot map to a Windows path"),
         "{}",
         out.stderr
     );

@@ -128,9 +128,27 @@ pub fn run<S: AsRef<OsStr>>(args: &[S], input: Option<&str>) -> Output {
 
 /// 同上，但可以指定工作目录（测相对路径）。
 pub fn run_in<S: AsRef<OsStr>>(cwd: Option<&Path>, args: &[S], input: Option<&str>) -> Output {
+    run_in_env(cwd, args, input, &[])
+}
+
+/// 带额外环境变量运行（例如 `RRM_LANG=zh`）。
+pub fn run_env<S: AsRef<OsStr>>(args: &[S], env: &[(&str, &str)]) -> Output {
+    run_in_env(None, args, None, env)
+}
+
+/// 同上，可同时指定工作目录、stdin 与环境变量。
+pub fn run_in_env<S: AsRef<OsStr>>(
+    cwd: Option<&Path>,
+    args: &[S],
+    input: Option<&str>,
+    env: &[(&str, &str)],
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rrm"));
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
+    }
+    for (key, value) in env {
+        command.env(key, value);
     }
     command
         .args(args)

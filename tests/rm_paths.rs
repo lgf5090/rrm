@@ -136,6 +136,17 @@ fn device_names_inside_a_tree_are_removed() {
 fn an_unmappable_posix_path_is_refused_with_a_hint() {
     let out = run(&["/definitely/not/a/wsl/path"], None);
     assert_eq!(out.status, 1);
+    assert!(
+        out.stderr_has("cannot map to a Windows path"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn rrm_lang_zh_keeps_chinese_diagnostics() {
+    let out = common::run_env(&["/definitely/not/a/wsl/path"], &[("RRM_LANG", "zh")]);
+    assert_eq!(out.status, 1);
     assert!(out.stderr_has("无法映射到 Windows 路径"), "{}", out.stderr);
 }
 

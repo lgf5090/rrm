@@ -144,7 +144,10 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
             let path = path_from_prefix(r"\\?\", &wide[4..]);
             return Ok(mapped_from(path, Flavor::Unc, original, text));
         } else if text.starts_with("//./") {
-            return fail("不支持设备路径；请使用普通盘符路径或 \\\\?\\ 前缀");
+            return fail(&crate::lang::pick(
+                "unsupported device path; use a regular drive path or the \\\\?\\ prefix",
+                "不支持设备路径；请使用普通盘符路径或 \\\\?\\ 前缀",
+            ));
         } else {
             let path = path_from_prefix(r"\\", &wide[2..]);
             return Ok(mapped_from(path, Flavor::Unc, original, text));
@@ -153,7 +156,10 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
     // UNC、长路径：原样交给 Win32；`\\.\` 设备命名空间明确拒绝。
     if text.starts_with(r"\\") {
         if text.starts_with(r"\\.\") {
-            return fail("不支持设备路径；请使用普通盘符路径或 \\\\?\\ 前缀");
+            return fail(&crate::lang::pick(
+                "unsupported device path; use a regular drive path or the \\\\?\\ prefix",
+                "不支持设备路径；请使用普通盘符路径或 \\\\?\\ 前缀",
+            ));
         }
         let wsl = text.to_ascii_lowercase();
         let flavor = if wsl.starts_with(r"\\wsl.localhost\") || wsl.starts_with(r"\\wsl$\") {
@@ -195,9 +201,10 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
         // 光一个 `/`（或 `//`）不对应任何 Windows 路径：Git Bash 的根是 `/c/..`，
         // WSL 得写成 `/mnt/c/..` 或 `\\wsl.localhost\..`。不能把它当成 WSL 的根目录。
         if wide.iter().all(|&unit| unit == b'/' as u16) {
-            return fail(
+            return fail(&crate::lang::pick(
+                "cannot map to a Windows path ('/' is not a Windows path; in Git Bash use /c/..., in WSL use /mnt/c/...)",
                 "无法映射到 Windows 路径（'/' 不是 Windows 路径；Git Bash 请写成 /c/...，WSL 请写成 /mnt/c/...）",
-            );
+            ));
         }
         // Git Bash（MSYSTEM 存在）里的 /tmp、/home 是 MSYS 自己的；不去猜 WSL 发行版。
         // 显式设置合法 RRM_WSL_DISTRO 时才按用户意图探测。
@@ -207,9 +214,10 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
             .filter(|name| valid_wsl_distro(name));
         let msystem = std::env::var_os("MSYSTEM").is_some();
         if !should_probe_wsl(msystem, explicit.as_deref()) {
-            return fail(
+            return fail(&crate::lang::pick(
+                "cannot map to a Windows path (in Git Bash use /c/... or cygpath -w; for WSL use /mnt/c/...)",
                 "无法映射到 Windows 路径（Git Bash 下请写成 /c/... 或用 cygpath -w 转换；WSL 路径请写成 /mnt/c/...）",
-            );
+            ));
         }
         let first = wide
             .iter()
@@ -230,9 +238,10 @@ pub fn map<S: AsRef<OsStr> + ?Sized>(operand: &S) -> Result<Mapped, String> {
                 return Ok(mapped_from(candidate, Flavor::WslDistro, original, text));
             }
         }
-        return fail(
+        return fail(&crate::lang::pick(
+            "cannot map to a Windows path (Git Bash: /c/...; WSL: /mnt/c/... or \\\\wsl.localhost\\<distro>\\...)",
             "无法映射到 Windows 路径（Git Bash 请写成 /c/...，WSL 请写成 /mnt/c/... 或 \\\\wsl.localhost\\<发行版>\\...）",
-        );
+        ));
     }
     Ok(mapped_from(
         PathBuf::from(original),
@@ -441,7 +450,12 @@ mod tests {
     fn device_paths_are_rejected_with_a_hint() {
         for text in [r"\\.\C:\x", "//./C:/x", r"\\.\PhysicalDrive0"] {
             let err = map(text).err().unwrap_or_else(|| panic!("{text} 应被拒绝"));
-            assert!(err.contains("设备路径"), "{text}: {err}");
+            let expected = if crate::lang::zh() {
+                "设备路径"
+            } else {
+                "device path"
+            };
+            assert!(err.contains(expected), "{text}: {err}");
             assert!(err.contains("\\\\?\\"), "{text}: {err}");
         }
     }
