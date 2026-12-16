@@ -22,6 +22,7 @@ pub const ATTR_REPARSE: u32 = 0x400;
 
 const INVALID: isize = -1;
 const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
 const TOKEN_QUERY: u32 = 0x8;
 const TOKEN_USER: u32 = 1;
 const SE_FILE_OBJECT: u32 = 1;
@@ -1094,10 +1095,40 @@ pub fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-fn fixed(root: &Path) -> bool {
+fn drive_type(root: &Path) -> u32 {
     let root = wide(root);
     // SAFETY: root 以 0 结尾。
-    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+    unsafe { GetDriveTypeW(root.as_ptr()) }
+}
+
+fn fixed(root: &Path) -> bool {
+    drive_type(root) == DRIVE_FIXED
+}
+
+/// 路径是否位于高延迟远程卷：UNC（含 `\\?\UNC\`、`\\wsl.localhost\`）或映射的网络盘。
+/// 这些卷上小目录也值得并行，`PARALLEL_MIN` 会随之调低。
+pub fn is_remote_path(path: &Path) -> bool {
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if units.len() >= 8
+        && units[..4] == [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]
+        && units[4..8]
+            .iter()
+            .zip(r"UNC\".encode_utf16())
+            .all(|(a, b)| (*a as u8).eq_ignore_ascii_case(&(b as u8)))
+    {
+        return true;
+    }
+    // `\\server\share\...`（不含 `\\?\` 与 `\\.\` 命名空间）。
+    if units.len() >= 2
+        && units[0] == b'\\' as u16
+        && units[1] == b'\\' as u16
+        && !(units.len() >= 4
+            && (units[2] == b'?' as u16 || units[2] == b'.' as u16)
+            && units[3] == b'\\' as u16)
+    {
+        return true;
+    }
+    drive_root(path).is_some_and(|root| drive_type(&root) == DRIVE_REMOTE)
 }
 
 /// 本地固定卷且格式为 NTFS。
@@ -1288,14 +1319,15 @@ fn volume_of_mount_substitute(name: &str) -> Option<String> {
 }
 
 /// `link` 是 MOUNT_POINT 且指向与起始卷不同的卷时返回 true（`--one-file-system` 跳过它）。
-/// 目录 symlink 不在此列；目标卷解析失败时按跨卷处理（fail-closed：宁可跳过并提示，
+/// 目录 symlink 不在此列；起始卷或目标卷解析失败时按跨卷处理（fail-closed：宁可跳过并提示，
 /// 也不在 `--one-file-system` 下静默删掉无法确认归属的挂载点）。
 pub fn is_other_volume_mount(link: &Path, tag: u32, root_volume: Option<&str>) -> bool {
     if tag != IO_REPARSE_TAG_MOUNT_POINT {
         return false;
     }
     let Some(root) = root_volume else {
-        return false;
+        // 起始卷取不到（如 UNC 根）：无法证明同卷，按跨卷跳过。
+        return true;
     };
     match mount_target_volume(link) {
         Some(target) => !target.eq_ignore_ascii_case(root),
@@ -1787,12 +1819,25 @@ mod tests {
             IO_REPARSE_TAG_MOUNT_POINT,
             Some(r"\\?\Volume{00000000-0000-0000-0000-000000000000}")
         ));
-        // 起始卷未知（如 UNC 根取不到卷名）：无法比较，维持不跳过。
-        assert!(!is_other_volume_mount(
+        // 起始卷未知（如 UNC 根取不到卷名）：无法比较，按跨卷 fail-closed 跳过。
+        assert!(is_other_volume_mount(
             Path::new(r"C://nonexistent-rrm-link"),
             IO_REPARSE_TAG_MOUNT_POINT,
             None
         ));
+    }
+
+    #[test]
+    fn remote_paths_are_recognized() {
+        assert!(is_remote_path(Path::new(r"\\?\UNC\server\share\dir")));
+        assert!(is_remote_path(Path::new(r"\\?\unc\server\share\dir")));
+        assert!(is_remote_path(Path::new(r"\\server\share\dir")));
+        assert!(is_remote_path(Path::new(r"\\wsl.localhost\Ubuntu\home")));
+        assert!(!is_remote_path(Path::new(r"C:\Windows")));
+        assert!(!is_remote_path(Path::new(r"\\?\C:\Windows")));
+        assert!(!is_remote_path(Path::new(
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\dir"
+        )));
     }
 
     fn mount_point_buffer(substitute: &str) -> Vec<u8> {

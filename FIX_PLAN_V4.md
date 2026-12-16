@@ -58,11 +58,13 @@
   - 验证：`rm_interactive` 18 passed（新增空目录单问、拒绝 descend 无父追问、拒绝文件仍问父目录、拒绝子目录不再问祖先、锁定文件仅 1 条错误）；`rm_diff_gitbash` 23 passed；clippy 干净。
   - 与 v3 的差异：v3 称“拒绝文件后 GNU 不再问祖先/退出 0”已被实测否定，故 `allow(File)==false` 不置 blocked。
 - [x] **T2.4 PF-4 + FN-3 多根按卷元数据与 `across` 策略**：
-  - 按 `(across, root_volume)` 将多根分组，各组独立 Walk/root_volume/across（同组共享线程池）：修复“只看首根”、多卷 `--one-file-system` 误判与不同介质调度错配。
+  - 按 `(across, root_volume, parallel_min)` 将多根分组，各组独立 Walk/root_volume/across/阈值（同组共享线程池）：修复“只看首根”、多卷 `--one-file-system` 误判与不同介质调度错配；并行失败归属改为匹配最长操作数前缀（重叠根不误归属）。
   - `win::is_solid` 改为 `dir_parallel_allowed`：仅 `seek_penalty()==Some(true)` 确认机械盘才关闭目录级并行；UNC/WSL/可移动/未知默认开启。
+  - 远程卷（UNC/`\\wsl.localhost`/映射网络盘，`win::is_remote_path`）的并行/分片阈值 `PARALLEL_MIN` 64→16；README 性能说明补充。
+  - `root_volume=None`（UNC 根等取不到起始卷）与挂载目标解析失败均 fail-closed：`--one-file-system` 跳过并提示；T4.4 已补 `FSCTL_GET_REPARSE_POINT` 解析目标卷，真实跨卷 junction（C:→D:）验证。
   - 并行 links 跳过跨卷挂载点时置 `failed = true`，抑制祖先 `Directory not empty` 级联（与顺序 blocked 语义一致）。
-  - 验证：`--bin rrm` 55 passed（新增 `directory_parallel_is_disabled_only_for_confirmed_rotational_disks`）；`rm_links` 7、`rm_basic` 28、`rm_engine` 8 passed；clippy 干净。
-  - 未做/风险：本机未创建真实跨卷挂载点，`--one-file-system` 跨卷/多卷仅代码与单测路径验证；`mount_target_volume` 长路径查询（FN-4 后半）见 T4.4（已补 FSCTL 解析）。
+  - 验证：`--bin rrm` 61 passed（新增 remote 路径单测）；`rm_links` 8 passed（新增真实跨卷 junction 跳过/保留/无父目录级联用例，自动探测 D:–Z:）；`rm_basic` 28、`rm_engine` 9、clippy 干净。
+  - 未做/环境限制：本机无 SMB/WSL 远程共享，远程阈值仅路径判定单测与代码路径覆盖；跨卷用例在单卷环境自动跳过。
 - [x] **T2.5 PF-3 + ENG-5 操作数分类/Top-level 句柄化（第一批）**：
   - 新增 `win::Entry`（一次 `CreateFileW(DELETE|READ_ATTRIBUTES|SYNCHRONIZE, OPEN_REPARSE_POINT)` + 句柄查属性/tag）；无询问且非 `--recycle` 的顶层文件/链接直接在同一句柄 Ex 删除，失败按 PermissionDenied/50/87 安全回退旧路径；DELETE 打开被拒（如目录 ACL）退回仅判型旧路径。
   - `fast_dir_root`/`remove_operand` 复用 `Mapped::base()`，不再重复 `std::path::absolute`；`is_volume_root` 对普通盘符/VerbatimDisk 有父目录时不再打开句柄（仅设备/UNC 类才查最终路径）。
@@ -123,7 +125,7 @@
 |---|---|---|
 | 2026-12-16 | D-0 | 基线：`cargo test --quiet` 152 passed；`cargo clippy --all-targets -- -D warnings` 干净；release 470,016 B。 |
 | 2026-12-16 | T2.3 | 实测 Git rm：拒绝文件仍追问父目录；拒绝子目录/descend 不追问祖先 → 区分 `failed` 与 `blocked`，不把拒绝文件设 blocked。 |
-| 2026-12-16 | T2.4 | `dir_parallel_allowed` 仅 `seek_penalty==Some(true)` 关闭目录并行；多根按 `(across, root_volume)` 分组；`across=false` 只剩目录时保留 `notify_all` 防丢唤醒。 |
+| 2026-12-16 | T2.4 | `dir_parallel_allowed` 仅 `seek_penalty==Some(true)` 关闭目录并行；多根按 `(across, root_volume, parallel_min)` 分组；远程卷阈值 16；`root_volume=None`/目标卷不可判定 fail-closed；真实跨卷 junction（C:→D:）验证 skip 保留目标、无父目录级联、退出 0。 |
 | 2026-12-16 | T4.4 | 实测 `GetVolumeNameForVolumeMountPointW` 对同卷目录 junction 返回 87；改为 `FSCTL_GET_REPARSE_POINT` 解析 SubstituteName（实测 MountPoint 缓冲 PathBuffer 偏移 16、无 Flags 字段），同卷 junction 解析出当前卷、跨卷/未知 fail-closed。 |
 | 2026-12-16 | T4.5 | Target 单入口重构完成：分类一次缓存、执行只消费 Target；批次边界释放 Entry 句柄避免重叠目录冲突，`-f` 下判型后 NotFound 静默；全量 **171 passed**。 |
 | 2026-12-16 | 最终 | 全量 `cargo test` **171 passed**（58+28+23+9+13+18+7+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |

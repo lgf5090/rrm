@@ -21,6 +21,8 @@ use crate::win::{self, Child, Kind};
 
 /// 少于这个数目的文件就在当前线程直接删：开线程比删还贵。
 const PARALLEL_MIN: usize = 64;
+/// 远程卷（SMB/WSL UNC/映射网络盘）单次操作延迟高：小目录也值得并行。
+const PARALLEL_MIN_REMOTE: usize = 16;
 /// 多少次删除之后重新看一次并发数。
 const WINDOW: u32 = 128;
 /// 每次删除的 CPU 成本最多涨这么多；再涨就是纯排队，加了也白加。
@@ -243,6 +245,7 @@ struct Walk<'a> {
     changed: Condvar,
     progress: &'a Progress,
     across: bool,
+    parallel_min: usize,
     one_file_system: bool,
     /// `--one-file-system` 时起始卷的 GUID 名（同一分组内相同）。
     root_volume: Option<String>,
@@ -265,12 +268,22 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
     remove_trees(std::slice::from_ref(&path.to_path_buf()), plan)
 }
 
-/// 并行删除多棵树。按“目录级并行策略 + 起始卷”分组：同组共享一次线程池与自适应，
-/// 不同介质/不同卷各自用自己的 `across` 与 `root_volume`（多根修复）。
+/// 远程卷降低文件分片/并行动作阈值（网络往返延迟下，小批量也值得并行）。
+fn parallel_min_for(path: &Path) -> usize {
+    if win::is_remote_path(path) {
+        PARALLEL_MIN_REMOTE
+    } else {
+        PARALLEL_MIN
+    }
+}
+
+/// 并行删除多棵树。按“目录级并行策略 + 起始卷/阈值”分组：同组共享一次线程池与自适应，
+/// 不同介质/不同卷各自用自己的 `across`、`root_volume` 与 `parallel_min`（多根修复）。
 pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
     struct Group {
         across: bool,
         volume: Option<String>,
+        parallel_min: usize,
         tops: Vec<PathBuf>,
     }
     let mut groups: Vec<Group> = Vec::new();
@@ -278,12 +291,14 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
         // 整棵树都用 `\\?\` 路径：长路径、行尾点/空格这类名字才删得掉。
         let top = win::verbatim(path).unwrap_or_else(|_| path.clone());
         let across = win::dir_parallel_allowed(&top);
+        let parallel_min = parallel_min_for(&top);
         let volume = plan
             .one_file_system
             .then(|| win::volume_name_of_root(&top))
             .flatten();
         let found = groups.iter_mut().find(|group| {
             group.across == across
+                && group.parallel_min == parallel_min
                 && match (&group.volume, &volume) {
                     (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
                     (None, None) => true,
@@ -295,6 +310,7 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
             None => groups.push(Group {
                 across,
                 volume,
+                parallel_min,
                 tops: vec![top],
             }),
         }
@@ -302,7 +318,13 @@ pub fn remove_trees(roots: &[PathBuf], plan: &Plan) -> Report {
 
     let mut report = Report::default();
     for group in groups {
-        let mut part = remove_trees_group(&group.tops, plan, group.across, group.volume);
+        let mut part = remove_trees_group(
+            &group.tops,
+            plan,
+            group.across,
+            group.parallel_min,
+            group.volume,
+        );
         report.removed += part.removed;
         report.bytes += part.bytes;
         report.failed.append(&mut part.failed);
@@ -321,6 +343,7 @@ fn remove_trees_group(
     tops: &[PathBuf],
     plan: &Plan,
     across: bool,
+    parallel_min: usize,
     root_volume: Option<String>,
 ) -> Report {
     let mut report = Report::default();
@@ -386,6 +409,7 @@ fn remove_trees_group(
         changed: Condvar::new(),
         progress: &progress,
         across,
+        parallel_min,
         one_file_system: plan.one_file_system,
         root_volume,
         pace: &pace,
@@ -462,7 +486,7 @@ impl Walk<'_> {
             } else if wake_one {
                 self.changed.notify_one();
             }
-            if who == Who::Alone && seen >= PARALLEL_MIN && share {
+            if who == Who::Alone && seen >= self.parallel_min && share {
                 return true;
             }
         }
@@ -644,7 +668,7 @@ impl Walk<'_> {
             self.log.lock().unwrap().extend(logged_links);
         }
         let mut shares = Vec::new();
-        if files.len() < PARALLEL_MIN {
+        if files.len() < self.parallel_min {
             if !files.is_empty() {
                 failed |= self.remove(&dir, &path, &files);
             }
@@ -1297,5 +1321,18 @@ mod tests {
         let mut timing = Timing::default();
         assert_eq!(window(&mut timing, 1, 100.0, Duration::from_millis(10)), 2);
         assert_eq!(window(&mut timing, 2, 210.0, Duration::from_millis(9)), 4);
+    }
+
+    #[test]
+    fn remote_volumes_use_a_lower_parallel_threshold() {
+        assert_eq!(
+            parallel_min_for(Path::new(r"\\?\UNC\server\share\dir")),
+            PARALLEL_MIN_REMOTE
+        );
+        assert_eq!(
+            parallel_min_for(Path::new(r"\\server\share\dir")),
+            PARALLEL_MIN_REMOTE
+        );
+        assert_eq!(parallel_min_for(Path::new(r"C:\Windows")), PARALLEL_MIN);
     }
 }

@@ -91,9 +91,64 @@ fn one_file_system_still_removes_same_volume_junctions() {
     assert!(sb.exists("target/keep.txt"), "目标必须完好");
 }
 
-// 跨卷挂载点需要管理员用 mountvol 挂载另一个卷，普通测试环境无法稳定创建，
-// 因此只对纯判定（is_other_volume_mount 的 tag 门槛与取不到卷时的回退）做单测，
-// 跨卷跳过路径由代码审阅覆盖。
+// 跨卷挂载点：在存在第二个可写固定卷（D:–Z:）的机器上真实创建跨卷 junction 验证；
+// 单卷环境自动跳过（判定逻辑另有 win.rs 单测覆盖）。
+
+struct OtherVolumeTemp(std::path::PathBuf);
+
+impl Drop for OtherVolumeTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 在另一个可写固定卷（D:–Z:）上建一个临时目录；没有第二卷时返回 None。
+fn other_volume_temp(tag: &str) -> Option<OtherVolumeTemp> {
+    for letter in 'D'..='Z' {
+        let root = format!("{letter}:\\");
+        if !std::path::Path::new(&root).is_dir() {
+            continue;
+        }
+        let dir =
+            std::path::Path::new(&root).join(format!("rrm-test-xvol-{}-{tag}", std::process::id()));
+        if std::fs::create_dir(&dir).is_ok() {
+            return Some(OtherVolumeTemp(dir));
+        }
+    }
+    None
+}
+
+#[test]
+fn one_file_system_skips_a_cross_volume_junction_without_parent_cascade() {
+    let sb = Sandbox::new("one-fs-cross");
+    let Some(other) = other_volume_temp("skip") else {
+        return; // 单卷环境跳过
+    };
+    let target = other.0.clone();
+    sb.file("d/a.txt", "a");
+    std::fs::write(target.join("keep.txt"), "keep").unwrap();
+    let root = sb.path("d");
+    let link = root.join("mounted");
+    junction(&link, &target).unwrap();
+
+    let out = run(
+        &["-rf", "--one-file-system", root.to_string_lossy().as_ref()],
+        None,
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d/a.txt"), "同目录普通文件仍应删除");
+    assert!(std::fs::symlink_metadata(&link).is_ok(), "跨卷挂载点应保留");
+    assert!(root.is_dir(), "含保留挂载点的父目录不应被删");
+    assert_eq!(out.stderr.matches("skipping").count(), 1, "{}", out.stderr);
+    assert!(!out.stderr_has("Directory not empty"), "{}", out.stderr);
+    assert!(target.join("keep.txt").exists(), "目标内容必须完好");
+
+    // 关闭 --one-file-system 后只删链接本身，目标仍完好。
+    let out = run(&["-rf", root.to_string_lossy().as_ref()], None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!sb.exists("d"));
+    assert!(target.join("keep.txt").exists(), "目标内容必须完好");
+}
 
 #[test]
 fn a_link_inside_a_tree_is_counted_before_the_folder_goes() {

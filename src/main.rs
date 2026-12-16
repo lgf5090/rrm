@@ -222,11 +222,8 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
             let plan = exec.plan(options, false);
             let report = purge::remove_trees(&roots, &plan);
             for (failed, error) in &report.failed {
-                // 归属于哪个根操作数，就按那个操作数的写法回显。
-                let shown = mapped
-                    .iter()
-                    .find(|entry| failed.starts_with(entry.base()))
-                    .map(|entry| entry.show(failed));
+                // 归属于哪个根操作数，就按那个操作数的写法回显；重叠根取匹配最长者。
+                let shown = map_for_failed(&mapped, failed).map(|entry| entry.show(failed));
                 match shown {
                     Some(path) => {
                         eprintln!(
@@ -289,6 +286,14 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
         return 130;
     }
     status
+}
+
+/// 把并行引擎的失败路径归属到最具体的操作数（重叠根时不会归到更短的父根）。
+fn map_for_failed<'a>(mapped: &'a [Mapped], failed: &Path) -> Option<&'a Mapped> {
+    mapped
+        .iter()
+        .filter(|entry| failed.starts_with(entry.base()))
+        .max_by_key(|entry| entry.base().as_os_str().len())
 }
 
 /// 一次运行里由选项推导出的执行策略：`fast` 批次、单句柄删除与 `Plan` 构造只在这里决定。
@@ -1028,5 +1033,17 @@ mod tests {
             State::Failed(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
             _ => panic!("missing path should fail classification"),
         }
+    }
+
+    #[test]
+    fn failed_paths_attribute_to_the_most_specific_operand() {
+        let parent = paths::map("C:\\rrm-attr-parent").unwrap();
+        let child = paths::map("C:\\rrm-attr-parent\\child").unwrap();
+        let mapped = vec![parent, child];
+        let failed = Path::new("C:\\rrm-attr-parent\\child\\gone.txt");
+        assert_eq!(
+            map_for_failed(&mapped, failed).unwrap().base(),
+            Path::new("C:\\rrm-attr-parent\\child")
+        );
     }
 }
