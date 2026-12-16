@@ -874,6 +874,7 @@ impl Walk<'_> {
 
     fn request_handoff(&self) {
         if !self.handoff.swap(true, Ordering::Relaxed) {
+            crate::stats::bump(crate::stats::HANDOFF);
             let queue = self.queue.lock().unwrap();
             drop(queue);
             self.changed.notify_all();
@@ -932,6 +933,13 @@ impl Walk<'_> {
         self.pace
             .next_eval
             .store(n.saturating_add(WINDOW), Ordering::Relaxed);
+        crate::stats::record_pace_window(
+            elapsed.as_millis(),
+            allowed,
+            active,
+            f64::from(count) / elapsed.as_secs_f64(),
+            cpu_delta.as_secs_f64() * 1000.0 / f64::from(count),
+        );
         let more = allowed > queue.allowed;
         queue.allowed = allowed;
         drop(queue);

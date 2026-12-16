@@ -92,7 +92,7 @@
   - 验证：`--bin rrm` 55 passed、`rm_basic` 28、`rm_links` 7；clippy 干净。
 - [x] **T3.3 ENG-1 基准脚本与 `RRM_STATS`（先决可观测性，核心项）**：
   - `bench.py`：任一退出码非 0 立即抛错；默认 trials=3；输出 `median/min/MAD/runs_ms/codes` 与子进程 CPU 中位（`OpenProcess`+`GetProcessTimes`）；新增 `dirs` 语料（quick 1,000 目录×2，完整 4,000×2）与 `cmd rd` 基线；`-j 8` 换 `-j 4`；JSON 记录 git HEAD、exe SHA-256、平台/CPU/UTC；保留 `--baseline`。
-  - 未做（记录为 T4.8）：`--baseline` 二进制的真正 A/B 交替、node_modules 深层/大量操作数/`--recycle` 语料、系统忙碌率/Defender 状态采集、`RRM_STATS` 运行时计数器。
+  - 后续（T4.8 已补）：`--ab-exe` 同轮 A/B 交替、`node_modules`/深层/大量操作数/门控 `--recycle` 语料、Defender/电源/系统忙碌率、`RRM_STATS` 计数器与调速窗口。
   - 验证：`python -m py_compile scripts/bench.py`、`--help`、`run_once` 冒烟（CPU 时间可读）；未在本机重跑整套基准（耗时长）。
 - [x] **T3.4 ENG-2/3/4 测试、文档、CI 收尾**：
   - README：MSRV 1.88+、二进制约 470 KB、回收站目录需只读枚举、错误文案/Unicode 转义说明、`--one-file-system` 与尾斜杠链接差异、裸 `/` 保护、命名/别名应答说明；`cli` 帮助 `--recycle` 标注目录需统计大小；`purge.rs` 模块注释去掉旧 `FindFirstFileExW`。
@@ -124,7 +124,10 @@
   - `Dir` 增加无分配回调枚举 `for_each_entry`：`tree_size` 遍历只为子目录复制名字，文件只累加 size/计数，不再为文件构造 `Child`/`Box<[u16]>`。
   - `tree_size_with_threads` 改为工作队列并行遍历（默认核数上限 8，`-j` 透传到 `Batch::new`；`-j 1` 走原单线程路径）；句柄仍按“父目录 + 名字”弹出时只读打开，句柄数随深度受控；limit/取消/失败提前停止并唤醒所有等待线程。
   - 验证：`--bin rrm` 63 passed（新增并行/单线程一致与 limit 提前返回测试；`RRM_TEST_ACL=1` 下新增只读子目录 ACL 仍能统计测试通过）；`rm_basic` 30、`rm_links` 8 passed；clippy/fmt 干净。
-- [-] **T4.8 ENG-1 进阶**：延后。已落严格退出码、3 trials、MAD/min、子进程 CPU、dirs 语料与 cmd 基线；A/B 交替、更多语料、Defender/负载与 `RRM_STATS` 需较长基准会话，本轮未跑整套基准。
+- [x] **T4.8 ENG-1 进阶**：
+  - 新增 `src/stats.rs`（`RRM_STATS=1`）：原子计数 `open_full/open_rel/list_calls/set_disp/fallback_path/notfound/delete_pending/handoff`，调速窗口 `pace t_ms/allowed/active/rate/cpu_ms_per_op`；`main` 退出时打到 stderr；`rm_basic` 新增 `-f` 单文件 `open_full=1/set_disp=1` 与递归扫描计数断言。
+  - `test(bench)`：`--ab-exe` 同轮 A/B 交替（每轮重建语料）、`--stats`、`--only`；新增 `node_modules`/`deep`/`operands` 语料与 `RRM_BENCH_RECYCLE=1` 门控回收站语料；记录 Defender、电源计划、采样系统忙碌率；`--baseline` JSON 对比保留。
+  - 验证：`python -m py_compile`、`--help`；`--quick --trials 1 --only "operands rrm -f" --stats` 记录 stats（400 操作数 `open_full=400/set_disp=400`）与 Defender/电源/负载元数据；同二进制 `--ab-exe` 交替 A/B 冒烟 delta +0.9%（噪声级）；未跑整套长基准以节省主机时间。
 - [x] **T4.9 PF-5 剩余**：
   - `Execution` 拆分 `tree_parallel` 与 `handoff_on_readonly`；`Plan.handoff_on_readonly`、`Report.handoff`；`Walk` 遇只读文件/链接置 handoff（`AtomicBool` + 唤醒等待线程），`next`/`empty`/`remove`/`done` 停止领取与删除；`remove_trees` 传播 handoff；`remove_dir_tree` 收到 handoff 后保留已打印的 `-v`，丢弃并行失败，对同一根调用顺序引擎重跑剩余部分。
   - 顺序路径显示优化：`Mapped` 缓存 `verbatim_base`，`show()` 直接匹配 `\\?\` 子树，`Reporter` 不再逐条 `win::plain()` 分配临时 `PathBuf`。
@@ -143,4 +146,5 @@
 | 2026-12-16 | T4.6 | `RRM_LANG` 英文默认/中文回退；路径映射与回收站原因统一；多根错误按最长归属操作数下标再路径排序；新增 `RRM_LANG=zh` 与双锁定根顺序测试。 |
 | 2026-12-16 | T4.7 | `Dir::for_each_entry` 回调枚举不物化文件名字；`tree_size_with_threads` 并行工作队列 + limit/取消提前停止，`Batch::new` 透传 `-j`；ACL 测试 `RRM_TEST_ACL=1` 实测通过；`--bin rrm` 63 passed。 |
 | 2026-12-16 | T4.9 | TTY 无 `-f` 先并行遇只读项 handoff 顺序询问；`Mapped::verbatim_base` 免逐条 plain 分配；新增 3 个 TTY 模拟集成测试，`rm_interactive` 21 passed。 |
+| 2026-12-16 | T4.8 | `RRM_STATS=1` 原子计数/调速窗口；bench `--ab-exe` A/B 交替、`--stats`/`--only`、node_modules/deep/operands/门控 recycle 语料、Defender/电源/负载元数据；冒烟通过。 |
 | 2026-12-16 | 最终 | 全量 `cargo test` **177 passed**（61+30+23+9+13+18+8+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |

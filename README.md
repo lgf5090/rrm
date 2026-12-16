@@ -252,6 +252,25 @@ cargo clippy --all-targets -- -D warnings
 需要时用 `RRM_TEST_ROOT=1` 打开；真实回收站测试默认跳过，需要时用
 `RRM_TEST_RECYCLE=1 cargo test --test rm_recycle` 打开（会往当前用户回收站真放一个文件）。
 
+`RRM_TEST_TTY=1` 可在管道 stdin 下模拟交互终端（测试 TTY 只读交接/只读询问）。
+
+## 基准与可观测性
+
+```bash
+cargo build --release
+python scripts/bench.py --quick --trials 3
+python scripts/bench.py --quick --only operands --ab-exe C:/old/rrm.exe --stats
+RRM_STATS=1 target/release/rrm.exe -rf some_dir
+```
+
+`bench.py` 覆盖 many/flat/只读、目录密集 `dirs`、`node_modules` 风格、深层树、大量
+文件操作数与（`RRM_BENCH_RECYCLE=1` 门控的）`--recycle`；每次计时前重建语料，任一
+退出码非 0 立即失败；记录中位数/min/MAD、子进程 CPU、Defender 实时保护状态、电源计划、
+采样系统 CPU 忙碌率与 git HEAD/二进制 SHA-256。`--baseline` 对比旧 JSON，`--ab-exe`
+让当前构建与旧二进制在同一次运行里 A/B 交替（输出 `delta_pct`），`--stats` 把
+`RRM_STATS=1` 计数器写入结果 JSON（`open_full/open_rel/list_calls/set_disp/fallback_path/
+notfound/delete_pending/handoff` 与调速窗口 `pace t_ms=... allowed=... active=...`）。
+
 ## 许可
 
 删除引擎与回收站实现移植自 [Arke](https://github.com/Koimsurai/Arke)，其许可为

@@ -6,6 +6,7 @@ mod lang;
 mod paths;
 mod purge;
 mod recycle;
+mod stats;
 mod win;
 
 use std::fs;
@@ -100,7 +101,11 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Ok(cli::Parsed::Run(options, operands)) => ExitCode::from(run(&options, &operands)),
+        Ok(cli::Parsed::Run(options, operands)) => {
+            let code = run(&options, &operands);
+            stats::dump();
+            ExitCode::from(code)
+        }
         Err(message) => {
             eprintln!("{message}");
             eprintln!("Try '{} --help' for more information.", prog());
@@ -596,6 +601,7 @@ fn fast_root(state: &State) -> Option<PathBuf> {
 
 fn report_classify_failure(map: &Mapped, options: &Options, error: &io::Error) -> u8 {
     if error.kind() == io::ErrorKind::NotFound {
+        stats::bump(stats::NOT_FOUND);
         if options.force {
             return 0;
         }
@@ -917,6 +923,9 @@ fn report(map: &Mapped, path: &Path, error: &io::Error) {
 
 /// 把常见的 Win32 错误说成 rm 用的话；其余保留系统原文（去掉 Rust 追加的 `(os error N)`）。
 fn reason(error: &io::Error) -> String {
+    if error.raw_os_error() == Some(303) {
+        stats::bump(stats::DELETE_PENDING);
+    }
     let mapped = match error.raw_os_error() {
         Some(2 | 3 | 303) => Some("No such file or directory"),
         Some(5 | 1920) => Some("Permission denied"),
@@ -956,6 +965,7 @@ fn ask(question: &str) -> bool {
 
 /// 旧路径删除顶层非目录条目（Entry 不可用或 Ex 删除失败后的安全回退）。
 fn delete_top_without_handle(kind: ItemKind, attrs: u32, native: &Path) -> io::Result<()> {
+    stats::bump(stats::FALLBACK_PATH);
     if kind == ItemKind::Link {
         // 目录链接 / junction 要用 RemoveDirectory，文件链接用 DeleteFile。
         if attrs & win::ATTR_DIRECTORY != 0 {

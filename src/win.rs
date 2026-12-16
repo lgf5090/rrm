@@ -513,6 +513,7 @@ pub fn is_cloud_tag(tag: u32) -> bool {
 
 /// 一次拿到条目的属性与重解析 tag（不跟随链接）。非重解析点 tag 为 0。
 pub fn attribute_tag(path: &Path) -> io::Result<(u32, u32)> {
+    crate::stats::bump(crate::stats::OPEN_FULL);
     let name = wide(path);
     // SAFETY: name 以 0 结尾。只要属性 + 重解析 tag，不需要读写数据。
     let handle = unsafe {
@@ -565,6 +566,7 @@ impl Entry {
     /// 打开 `path`（不跟随最终重解析点）。`delete` 为真时申请 DELETE 权限并可用于删除；
     /// 仅判型时可传 false（用于权限不足的降级路径）。
     pub fn open(path: &Path, delete: bool) -> io::Result<Self> {
+        crate::stats::bump(crate::stats::OPEN_FULL);
         let name = wide(path);
         let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE | if delete { DELETE } else { 0 };
         // SAFETY: name 以 0 结尾；share 全开；BACKUP_SEMANTICS 用于打开目录句柄，
@@ -660,6 +662,7 @@ impl Dir {
 
     /// 从 `root` 目录句柄下按“最后一段名字”开一个对象。
     fn nt_open_relative(root: isize, name: &[u16], access: u32, options: u32) -> io::Result<isize> {
+        crate::stats::bump(crate::stats::OPEN_REL);
         let bytes = relative_name_len(name)?;
         let mut text = UnicodeString {
             length: bytes,
@@ -810,6 +813,7 @@ impl Dir {
         let buffer_bytes = (buffer.len() * 8) as u32;
         let mut restart = 1u8;
         loop {
+            crate::stats::bump(crate::stats::LIST_CALLS);
             let mut status = IoStatusBlock::default();
             // SAFETY: self.0 有效；buffer 可写且长度正确；restart 首轮 1，之后 0。
             let result = unsafe {
@@ -943,6 +947,7 @@ fn clear_readonly_handle(handle: isize) -> io::Result<bool> {
 /// 不会因别人还以 `FILE_SHARE_DELETE` 打开着而拖住父目录；并忽略只读属性，省掉清属性回退）。
 /// 不支持 Ex 的老系统 / FAT / exFAT 退回 class 13 传统语义。
 fn mark_delete(handle: isize, status: &mut IoStatusBlock) -> io::Result<()> {
+    crate::stats::bump(crate::stats::SET_DISP);
     let mut ex = DispositionEx {
         flags: FILE_DISPOSITION_DELETE
             | FILE_DISPOSITION_POSIX_SEMANTICS
@@ -994,6 +999,7 @@ impl Drop for Dir {
 /// 按完整路径打开目录（顶层 / 顺序引擎用）。优先要 `DELETE` 权，好让最后能直接 `delete()`；
 /// 权限不足（ACCESS_DENIED）时退回只读遍历的句柄，删除目录时会以 Permission denied 上报。
 pub fn open_dir_handle(path: &Path) -> io::Result<Dir> {
+    crate::stats::bump(crate::stats::OPEN_FULL);
     let name = wide(path);
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
@@ -1015,6 +1021,7 @@ pub fn open_dir_handle(path: &Path) -> io::Result<Dir> {
             return Err(error);
         }
         // SAFETY: 同上，只是少了 DELETE 权；只读遍历仍可用，删目录会失败并上报。
+        crate::stats::bump(crate::stats::OPEN_FULL);
         handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
@@ -1046,6 +1053,12 @@ pub fn open_top_dir(path: &Path) -> io::Result<Dir> {
 fn nt_error(status: i32) -> io::Error {
     // SAFETY: 纯函数，任何 NTSTATUS 都能换算。
     let code = unsafe { RtlNtStatusToDosError(status) };
+    if status == 0xC000_0056u32 as i32 || code == 303 {
+        crate::stats::bump(crate::stats::DELETE_PENDING);
+    }
+    if status == STATUS_NO_SUCH_FILE || code == 2 || code == 3 {
+        crate::stats::bump(crate::stats::NOT_FOUND);
+    }
     io::Error::from_raw_os_error(code as i32)
 }
 

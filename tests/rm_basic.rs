@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Sandbox, run, run_in, run_program};
+use common::{Sandbox, run, run_env, run_in, run_program};
 
 #[test]
 fn removes_a_file() {
@@ -457,4 +457,28 @@ fn a_batch_with_a_busy_file_reports_it_and_deletes_the_rest() {
         .map(|entry| entry.file_name())
         .collect();
     assert_eq!(left, vec![std::ffi::OsString::from("locked.txt")]);
+}
+
+#[test]
+fn rrm_stats_reports_single_handle_delete_and_scan_counts() {
+    let sb = Sandbox::new("stats");
+    let file = sb.file("a.txt", "x");
+    let out = run_env(
+        &["-f", file.to_string_lossy().as_ref()],
+        &[("RRM_STATS", "1")],
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(out.stderr_has("rrm stats:"), "{}", out.stderr);
+    assert!(out.stderr_has("open_full=1"), "{}", out.stderr);
+    assert!(out.stderr_has("set_disp=1"), "{}", out.stderr);
+
+    sb.file("d/sub/b.txt", "y");
+    let dir = sb.path("d");
+    let out = run_env(
+        &["-rf", dir.to_string_lossy().as_ref()],
+        &[("RRM_STATS", "1")],
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(out.stderr_has("list_calls="), "{}", out.stderr);
+    assert!(out.stderr_has("open_rel="), "{}", out.stderr);
 }
