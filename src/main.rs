@@ -252,6 +252,12 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
             }
             continue;
         }
+        let consumed =
+            try_batch_file_operands(&mut states, index, &mapped, options, &exec, &mut status);
+        if consumed > 0 {
+            index += consumed;
+            continue;
+        }
         let current = index;
         let state = std::mem::replace(&mut states[current], State::Done);
         index += 1;
@@ -286,6 +292,150 @@ fn run(options: &Options, operands: &[std::ffi::OsString]) -> u8 {
         return 130;
     }
     status
+}
+
+/// 无询问、无 `-v` 时，顶层文件/链接操作数的并行批次大小与最小触发数。
+const TOP_BATCH_WINDOW: usize = 256;
+const TOP_BATCH_MIN_OPERANDS: usize = 8;
+
+struct BatchDelete {
+    entry: win::Entry,
+    native: PathBuf,
+    kind: ItemKind,
+    attrs: u32,
+}
+
+/// 把同批顶层文件/链接操作数并行分类后并行删除：每项仍是单句柄 `Entry::open`+删除
+/// （CREATE 次数与逐项路径相同），总墙钟随线程数下降；返回消耗的操作数个数（0 表示
+/// 本窗口不满足条件，交回逐项路径以保持目录/错误顺序）。
+fn try_batch_file_operands(
+    states: &mut [State],
+    index: usize,
+    mapped: &[Mapped],
+    options: &Options,
+    exec: &Execution,
+    status: &mut u8,
+) -> usize {
+    if !exec.direct_delete || options.verbose || options.threads <= 1 {
+        return 0;
+    }
+    // 当前操作数必须是可一次性删除的非目录 Target；目录/失败/拒绝留给逐项路径。
+    let State::Target(current) = &states[index] else {
+        return 0;
+    };
+    if current.entry.is_none() {
+        return 0;
+    }
+    let width = (mapped.len() - index).min(TOP_BATCH_WINDOW);
+    if width < TOP_BATCH_MIN_OPERANDS {
+        return 0;
+    }
+    let threads = options.threads.clamp(1, 32);
+    let mut pending: Vec<(usize, ())> = Vec::new();
+    for (pos, slot) in states.iter().enumerate().skip(index).take(width) {
+        if matches!(slot, State::Pending) {
+            pending.push((pos, ()));
+        }
+    }
+    let classified = run_parallel(pending, threads, |pos, ()| {
+        if win::cancel_flag().load(Ordering::Relaxed) {
+            (pos, State::Done)
+        } else {
+            (pos, classify(&mapped[pos], exec.direct_delete))
+        }
+    });
+    for (pos, state) in classified {
+        states[pos] = state;
+    }
+    let all_deletable = (index..index + width)
+        .all(|pos| matches!(&states[pos], State::Target(target) if target.entry.is_some()));
+    if !all_deletable {
+        // 混合窗口（含目录/失败/拒绝/已释放句柄）：丢弃前瞻分类，保持逐项语义。
+        for slot in &mut states[index + 1..index + width] {
+            *slot = State::Pending;
+        }
+        return 0;
+    }
+    let mut items = Vec::with_capacity(width);
+    for (pos, slot) in states.iter_mut().enumerate().skip(index).take(width) {
+        let state = std::mem::replace(slot, State::Done);
+        if let State::Target(target) = state {
+            items.push((
+                pos,
+                BatchDelete {
+                    entry: target.entry.expect("checked all_deletable"),
+                    native: target.native,
+                    kind: target.kind,
+                    attrs: target.attrs,
+                },
+            ));
+        }
+    }
+    let results = run_parallel(items, threads, |pos, item| {
+        if win::cancel_flag().load(Ordering::Relaxed) {
+            return (pos, Ok(()));
+        }
+        let result = item.entry.delete().or_else(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied
+                || matches!(e.raw_os_error(), Some(50 | 87))
+            {
+                delete_top_without_handle(item.kind, item.attrs, &item.native)
+            } else {
+                Err(e)
+            }
+        });
+        (pos, result)
+    });
+    let mut ordered = results;
+    ordered.sort_by_key(|(pos, _)| *pos);
+    for (pos, result) in ordered {
+        match result {
+            Ok(()) => {}
+            Err(e) if options.force && e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                report(&mapped[pos], mapped[pos].base(), &e);
+                *status = 1;
+            }
+        }
+    }
+    width
+}
+
+/// 把任务均分到多个作用域线程上执行并收回结果（`-j 1` 时直接原地执行）。
+fn run_parallel<T: Send, R: Send>(
+    items: Vec<(usize, T)>,
+    threads: usize,
+    work: impl Fn(usize, T) -> (usize, R) + Sync,
+) -> Vec<(usize, R)> {
+    if threads <= 1 || items.len() <= 1 {
+        return items
+            .into_iter()
+            .map(|(pos, item)| work(pos, item))
+            .collect();
+    }
+    let workers = threads.min(items.len());
+    let mut buckets: Vec<Vec<(usize, T)>> = (0..workers).map(|_| Vec::new()).collect();
+    for (n, item) in items.into_iter().enumerate() {
+        buckets[n % workers].push(item);
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = buckets
+            .into_iter()
+            .map(|bucket| {
+                scope.spawn(move || {
+                    bucket
+                        .into_iter()
+                        .map(|(pos, item)| work(pos, item))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
+    })
 }
 
 /// 把并行引擎的失败路径归属到最具体的操作数（重叠根时不会归到更短的父根）。

@@ -65,11 +65,13 @@
   - 并行 links 跳过跨卷挂载点时置 `failed = true`，抑制祖先 `Directory not empty` 级联（与顺序 blocked 语义一致）。
   - 验证：`--bin rrm` 61 passed（新增 remote 路径单测）；`rm_links` 8 passed（新增真实跨卷 junction 跳过/保留/无父目录级联用例，自动探测 D:–Z:）；`rm_basic` 28、`rm_engine` 9、clippy 干净。
   - 未做/环境限制：本机无 SMB/WSL 远程共享，远程阈值仅路径判定单测与代码路径覆盖；跨卷用例在单卷环境自动跳过。
-- [x] **T2.5 PF-3 + ENG-5 操作数分类/Top-level 句柄化（第一批）**：
+- [x] **T2.5 PF-3 + ENG-5 操作数分类/Top-level 句柄化**：
   - 新增 `win::Entry`（一次 `CreateFileW(DELETE|READ_ATTRIBUTES|SYNCHRONIZE, OPEN_REPARSE_POINT)` + 句柄查属性/tag）；无询问且非 `--recycle` 的顶层文件/链接直接在同一句柄 Ex 删除，失败按 PermissionDenied/50/87 安全回退旧路径；DELETE 打开被拒（如目录 ACL）退回仅判型旧路径。
   - `fast_dir_root`/`remove_operand` 复用 `Mapped::base()`，不再重复 `std::path::absolute`；`is_volume_root` 对普通盘符/VerbatimDisk 有父目录时不再打开句柄（仅设备/UNC 类才查最终路径）。
+  - 大量顶层文件/链接操作数（无询问、无 `-v`、`-j > 1`）按 256 操作数窗口批量并行：`run_parallel` 并行判型与删除，每项仍为单句柄 1 CREATE；窗口中出现目录/失败/拒绝则回退逐项路径以保持语义与错误顺序；`-f` 下条目消失静默。
   - 静态计数结果（T4.5 后更新）：`rrm -f file` 2→**1** CREATE；`rrm -rf file` 5→**1**（T4.5 单次 `Entry::open` 判型并复用同一句柄删除）；紧跟目录批次后的文件操作数 7→**2**（T4.5：批次前瞻判型一次，释放句柄，执行时再打开删除；原为 3）。
-  - 验证：`rm_basic` 28、`rm_links` 7、`rm_guards` 13、`rm_paths` 14 passed；clippy 干净。
+  - 实测（本机 NVMe，单目录 2,000 文件操作数、相对名、3 轮中位）：`rrm -f` **4,224.8 → 2,317.4 ms（约 1.82×）**；同期 Git `rm -f` 5,543.7 ms；`-j 1` 保持串行语义。
+  - 验证：`rm_basic` 30 passed（新增批量 64 操作数与批量中锁定文件报错/其余删除用例）；全量 `cargo test` **177 passed**；clippy/fmt/probe 干净。
 - [x] **T2.6 FN-9 错误文案与空操作数（高频部分）**：
   - `reason()` 增加 2/3/303、5/1920、19、32/33、123、145、206、267 映射；未映射错误去掉 `(os error N)` 后缀；空操作数输出 `No such file or directory`（`-f` 仍静默）。
   - 未做（记录为 T4.6）：路径映射/回收站其余中文提示统一英文（可选 `RRM_LANG`）；多根批次错误按根序而非路径排序。
@@ -128,4 +130,5 @@
 | 2026-12-16 | T2.4 | `dir_parallel_allowed` 仅 `seek_penalty==Some(true)` 关闭目录并行；多根按 `(across, root_volume, parallel_min)` 分组；远程卷阈值 16；`root_volume=None`/目标卷不可判定 fail-closed；真实跨卷 junction（C:→D:）验证 skip 保留目标、无父目录级联、退出 0。 |
 | 2026-12-16 | T4.4 | 实测 `GetVolumeNameForVolumeMountPointW` 对同卷目录 junction 返回 87；改为 `FSCTL_GET_REPARSE_POINT` 解析 SubstituteName（实测 MountPoint 缓冲 PathBuffer 偏移 16、无 Flags 字段），同卷 junction 解析出当前卷、跨卷/未知 fail-closed。 |
 | 2026-12-16 | T4.5 | Target 单入口重构完成：分类一次缓存、执行只消费 Target；批次边界释放 Entry 句柄避免重叠目录冲突，`-f` 下判型后 NotFound 静默；全量 **171 passed**。 |
-| 2026-12-16 | 最终 | 全量 `cargo test` **171 passed**（58+28+23+9+13+18+7+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |
+| 2026-12-16 | T2.5 | 顶层文件/链接操作数批量并行（256 窗口，并行判型+删除，混合窗口回退逐项）；2,000 同目录文件操作数 `rrm -f` 4,225→2,317 ms（1.82×）；新增批量/锁定文件用例。 |
+| 2026-12-16 | 最终 | 全量 `cargo test` **177 passed**（61+30+23+9+13+18+8+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |

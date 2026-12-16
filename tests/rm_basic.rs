@@ -407,3 +407,54 @@ fn error_prefix_follows_argv0() {
     );
     assert!(out.stderr.contains("Try 'rm --help'"), "{}", out.stderr);
 }
+
+#[test]
+fn a_large_batch_of_file_operands_is_deleted() {
+    let sb = Sandbox::new("operand-batch");
+    let dir = sb.dir("d");
+    let mut args: Vec<std::ffi::OsString> = vec!["-f".into()];
+    for i in 0..64 {
+        let name = format!("f{i:03}.o");
+        std::fs::write(dir.join(&name), b"x").unwrap();
+        args.push(name.into());
+    }
+    let out = run_in(Some(&dir), &args, None);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "全部文件操作数都应被删除"
+    );
+}
+
+#[test]
+fn a_batch_with_a_busy_file_reports_it_and_deletes_the_rest() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let sb = Sandbox::new("operand-batch-busy");
+    let dir = sb.dir("d");
+    let busy = dir.join("locked.txt");
+    std::fs::write(&busy, b"x").unwrap();
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&busy)
+        .unwrap();
+    let mut args: Vec<std::ffi::OsString> = vec!["-f".into()];
+    args.push("locked.txt".into());
+    for i in 0..20 {
+        let name = format!("f{i:02}.txt");
+        std::fs::write(dir.join(&name), b"x").unwrap();
+        args.push(name.into());
+    }
+    let out = run_in(Some(&dir), &args, None);
+    drop(handle);
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    assert!(out.stderr_has("locked.txt"), "{}", out.stderr);
+    assert!(out.stderr_has("Device or resource busy"), "{}", out.stderr);
+    assert!(busy.exists(), "被占用文件应保留");
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("locked.txt")]);
+}
