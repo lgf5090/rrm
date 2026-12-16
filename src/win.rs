@@ -786,8 +786,8 @@ impl Dir {
     }
 
     /// 逐条枚举原始信息但不物化 `Child`/名字：`visit` 返回 false 立即停止。
-    /// 用于统计大小等只需要属性/大小的遍历，文件夹名字才按需复制。
-    fn for_each_entry(
+    /// 用于统计大小与大目录流式删除，文件夹名字才按需复制。
+    pub fn for_each_entry(
         &self,
         mut visit: impl FnMut(Kind, u32, u64, u32, &[u16]) -> bool,
     ) -> io::Result<()> {

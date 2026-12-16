@@ -336,6 +336,21 @@ pub fn remove_tree(path: &Path, plan: &Plan) -> Report {
     remove_trees(std::slice::from_ref(&path.to_path_buf()), plan)
 }
 
+/// 平铺目录超过这个条目数就边枚举边分批删除，避免整目录条目/名字同时驻留。
+/// 可用 `RRM_STREAM_AFTER` 调低（测试/极端调优）。
+const STREAM_AFTER: usize = 8192;
+
+fn stream_after() -> usize {
+    static THRESHOLD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("RRM_STREAM_AFTER")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(STREAM_AFTER)
+    })
+}
+
 /// 远程卷降低文件分片/并行动作阈值（网络往返延迟下，小批量也值得并行）。
 fn parallel_min_for(path: &Path) -> usize {
     if win::is_remote_path(path) {
@@ -616,7 +631,8 @@ impl Walk<'_> {
         base.join(child.os_name())
     }
 
-    /// 列出文件夹 `node`，删掉里面的文件（太多就分片），把子文件夹排进队列。
+    /// 列出文件夹 `node`，删掉里面的文件（太多就分片/流式删，超大平铺目录不整表驻留），
+    /// 把子文件夹排进队列。
     fn empty(&self, node: usize) -> usize {
         if self.is_cancelled() || self.handoff.load(Ordering::Relaxed) {
             return 0;
@@ -630,7 +646,6 @@ impl Walk<'_> {
             Some(dir) => dir,
             None => {
                 let (Some(parent), Some(name)) = (parent_dir, name) else {
-                    // 既没有已打开句柄也没有父句柄（不应发生）：按失败向上交还。
                     self.leave(node, true);
                     return 0;
                 };
@@ -639,12 +654,10 @@ impl Walk<'_> {
                     Ok(dir) => match dir.is_name_surrogate() {
                         Ok(false) => {
                             let dir = Arc::new(dir);
-                            // 存回节点：done() 取这个句柄的最后一个引用去删目录本身。
                             self.queue.lock().unwrap().nodes[node].dir = Some(Arc::clone(&dir));
                             dir
                         }
                         Ok(true) => {
-                            // 枚举后、进入前被换成了 junction / 目录 symlink：只删链接本身。
                             drop(dir);
                             let failed = match parent.remove_dir_link(&name) {
                                 Ok(()) => {
@@ -689,30 +702,63 @@ impl Walk<'_> {
                 dir
             }
         };
-        let children = match dir.list() {
-            Ok(children) => children,
-            Err(e) => {
-                let gone = e.kind() == io::ErrorKind::NotFound;
-                if !gone {
-                    let path = self.node_path(node);
-                    self.report(win::plain(&path), e);
-                }
-                self.leave(node, !gone);
-                return 0;
-            }
-        };
-        let count = children.len();
         let mut folders = Vec::new();
         let mut files = Vec::new();
         let mut links = Vec::new();
-        for child in children {
-            match child.kind {
+        let mut streaming = false;
+        let mut stream_chunk: Vec<Child> = Vec::new();
+        let stream_limit = stream_after();
+        let per = (self.most * 32).clamp(64, 256);
+        let mut failed = false;
+        let mut seen = 0usize;
+        let scanned = dir.for_each_entry(|kind, attrs, size, tag, units| {
+            if self.is_cancelled() || self.handoff.load(Ordering::Relaxed) {
+                return false;
+            }
+            seen += 1;
+            let child = Child {
+                name: Arc::from(units),
+                attrs,
+                size,
+                kind,
+                reparse_tag: tag,
+            };
+            if !streaming && seen > stream_limit {
+                // 超大目录：已读到的文件立刻纳入流式分片，之后边枚举边删。
+                streaming = true;
+                stream_chunk.append(&mut files);
+            }
+            if streaming && kind == Kind::File {
+                stream_chunk.push(child);
+                if stream_chunk.len() >= per {
+                    let chunk = std::mem::take(&mut stream_chunk);
+                    failed |= self.remove(&dir, node, &chunk);
+                    if self.handoff.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            match kind {
                 Kind::Dir => folders.push(child),
                 Kind::DirLink => links.push(child),
                 Kind::File => files.push(child),
             }
+            true
+        });
+        if let Err(e) = scanned {
+            let gone = e.kind() == io::ErrorKind::NotFound;
+            if !gone {
+                let path = self.node_path(node);
+                self.report(win::plain(&path), e);
+            }
+            self.leave(node, !gone);
+            return 0;
         }
-        let mut failed = false;
+        if self.is_cancelled() || self.handoff.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let count = seen;
         let mut logged_links = Vec::new();
         let link_base = if links.is_empty() {
             None
@@ -735,7 +781,6 @@ impl Walk<'_> {
                         crate::prog(),
                         crate::quote(&win::plain(&full).to_string_lossy())
                     );
-                    // 有意保留的挂载点：抑制祖先目录的 Directory not empty 级联报错。
                     failed = true;
                     continue;
                 }
@@ -766,11 +811,17 @@ impl Walk<'_> {
             self.log.lock().unwrap().extend(logged_links);
         }
         if self.handoff.load(Ordering::Relaxed) {
-            // 交给顺序引擎重新遍历；不要继续删剩余项或删祖先目录。
             return 0;
         }
         let mut shares = Vec::new();
-        if files.len() < self.parallel_min {
+        if streaming {
+            if !stream_chunk.is_empty() {
+                failed |= self.remove(&dir, node, &stream_chunk);
+                if self.handoff.load(Ordering::Relaxed) {
+                    return 0;
+                }
+            }
+        } else if files.len() < self.parallel_min {
             if !files.is_empty() {
                 failed |= self.remove(&dir, node, &files);
             }
@@ -788,18 +839,15 @@ impl Walk<'_> {
                 }
                 shares.push((node, Arc::clone(&folder), chunk));
             }
-            // 从末尾取，所以先取到的是最前面的那一份。
             shares.reverse();
         }
         let added = folders.len() + shares.len();
         let mut queue = self.queue.lock().unwrap();
-        // 先记上“还有一次待完成”，免得别人在 done 之前就把这个文件夹删了。
         queue.nodes[node].left = added + 1;
         for child in folders.into_iter().rev() {
             let at = queue.alloc(Node {
                 path: None,
                 name: Some(child.name),
-                // 子目录只带父句柄，自己的句柄等到 empty 时再打开（控制句柄数）。
                 parent_dir: Some(Arc::clone(&dir)),
                 dir: None,
                 parent: Some(node),
@@ -809,7 +857,6 @@ impl Walk<'_> {
             queue.folders.push(at);
         }
         queue.files.append(&mut shares);
-        // 按需唤醒：只叫醒最多“空闲槽位 / 新增任务数”个等待者，避免惊群。
         let wake_n = if queue.allowed > queue.active
             && (!queue.files.is_empty() || (self.across && !queue.folders.is_empty()))
         {
@@ -818,7 +865,6 @@ impl Walk<'_> {
             0
         };
         drop(queue);
-        // 本地这份句柄必须在 done() 之前放下；节点里的那份由 done 取走删目录。
         drop(dir);
         for _ in 0..wake_n {
             self.changed.notify_one();

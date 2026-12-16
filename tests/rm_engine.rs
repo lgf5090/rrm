@@ -228,3 +228,23 @@ fn fixed_pace_env_runs_without_adaptive_pace_windows() {
     assert!(!out.stderr_has("rrm stats: pace"), "{}", out.stderr);
     assert!(!sb.exists("d"));
 }
+
+#[test]
+fn huge_flat_directory_streams_and_removes_everything() {
+    let sb = Sandbox::new("stream-flat");
+    let dir = sb.dir("d");
+    for i in 0..300 {
+        std::fs::write(dir.join(format!("f{i:04}.txt")), b"x").unwrap();
+    }
+    sb.file("d/z-dir/inner.txt", "y");
+    for i in 0..10 {
+        std::fs::write(dir.join(format!("g{i:02}.txt")), b"z").unwrap();
+    }
+    let out = common::run_env(
+        &["-rf", dir.to_string_lossy().as_ref()],
+        &[("RRM_STREAM_AFTER", "32"), ("RRM_STATS", "1")],
+    );
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert!(!dir.exists(), "流式删除后目录应完全消失");
+    assert!(out.stderr_has("rrm stats:"), "{}", out.stderr);
+}
