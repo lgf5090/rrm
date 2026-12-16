@@ -111,7 +111,8 @@
   - [x] **PF-8 调速对照**：新增 `RRM_PACE=fixed`（关闭自适应、固定用 `-j` 上限，仅实验/基准用）；`paced()` 在 fixed 下不记录调速窗口；新增集成用例验证 fixed 模式输出无 pace 窗。
     - 对照实验（本机 NVMe，`dirs` 1000 目录×2 文件，每轮新建语料并交替 A/B）：默认 8 线程上限下 `fixed` 中位 4,014.0 ms vs adaptive 4,255.4 ms（−5.7%，各轮 3,627/3,853/4,175/5,328 vs 4,338/4,173/4,141/5,840，噪声大）；`-j 4` 下 fixed 4,059.0 vs adaptive 4,144.5 ms（−2.1%，within noise）。结论：按验收口径 fixed 4 档未稳定快过 5%，默认仍保持自适应冷启动；保留 `RRM_PACE=fixed` 供后续受控对照。
   - [ ] **PF-9 流式枚举**：待补。
-  - [ ] **SEC-8 备份语义**：待补。
+  - [x] **SEC-8 备份语义**：移除 `open_child_dir` / `remove_dir_link` 的 `FILE_OPEN_FOR_BACKUP_INTENT`（顶层 `CreateFileW` 仍保留必需的 `BACKUP_SEMANTICS`）；普通令牌下全量测试通过；README 安全边界注明备份/还原特权令牌下 Windows 备份语义可能绕过 deny ACE。
+  - 验证：`--bin rrm` 64、`rm_links` 8、`rm_engine` 12、`rm_basic` 31 passed；clippy/fmt 干净。
 - [x] **T4.4 FN-4 后半：`mount_target_volume` 长路径/verbatim 查询**：
   - 改用 `FSCTL_GET_REPARSE_POINT` 读取挂载点重解析数据，解析 SubstituteName（`\??\Volume{...}\...` 或 `\??\X:\...`）得到目标卷 GUID 名；同时支持 verbatim/普通路径候选、悬空 junction；替换只认真正卷挂载点的 `GetVolumeNameForVolumeMountPointW`。
   - 目标卷无法解析时按跨卷处理（fail-closed：`--one-file-system` 下跳过并提示，不静默删除归属不明的 MOUNT_POINT）。
@@ -154,4 +155,5 @@
 | 2026-12-16 | T4.8 | `RRM_STATS=1` 原子计数/调速窗口；bench `--ab-exe` A/B 交替、`--stats`/`--only`、node_modules/deep/operands/门控 recycle 语料、Defender/电源/负载元数据；冒烟通过。 |
 | 2026-12-16 | PF-7 | Node 仅根保存路径、子节点按父链懒重建；节点完成回收槽位复用；Child.name 改 Arc 共享；深层错误路径重建测试通过。 |
 | 2026-12-16 | PF-8 | 新增 `RRM_PACE=fixed` 调速对照开关；dirs 1000×2 交替实验：fixed8 −5.7%、fixed4 −2.1%（高噪声），未达 >5% 稳定阈值，保持默认自适应。 |
+| 2026-12-16 | SEC-8 | 去掉子目录相对打开/删链接的 `FILE_OPEN_FOR_BACKUP_INTENT`，顶层 `BACKUP_SEMANTICS` 保留；普通用户全量测试通过并更新威胁边界文档。 |
 | 2026-12-16 | 最终 | 全量 `cargo test` **177 passed**（61+30+23+9+13+18+8+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |

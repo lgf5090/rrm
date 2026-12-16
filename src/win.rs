@@ -65,7 +65,6 @@ const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
-const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_ATTRIBUTE_TAG_INFO_CLASS: u32 = 9;
 /// 读取重解析点数据：`CTL_CODE(FILE_DEVICE_FILE_SYSTEM=9, 42, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)`。
@@ -706,10 +705,7 @@ impl Dir {
             self.0,
             name,
             DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_DIRECTORY_FILE
-                | FILE_SYNCHRONOUS_IO_NONALERT
-                | FILE_FLAG_OPEN_REPARSE_POINT
-                | FILE_OPEN_FOR_BACKUP_INTENT,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_FLAG_OPEN_REPARSE_POINT,
         )?;
         Ok(Dir(handle))
     }
@@ -750,10 +746,7 @@ impl Dir {
             self.0,
             name,
             DELETE | SYNCHRONIZE,
-            FILE_DIRECTORY_FILE
-                | FILE_SYNCHRONOUS_IO_NONALERT
-                | FILE_FLAG_OPEN_REPARSE_POINT
-                | FILE_OPEN_FOR_BACKUP_INTENT,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_FLAG_OPEN_REPARSE_POINT,
         )?;
         let mut status = IoStatusBlock::default();
         let marked = mark_delete(handle, &mut status);

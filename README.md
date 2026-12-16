@@ -151,6 +151,10 @@ rrm: it is dangerous to operate recursively on 'C:\'
 - 威胁模型边界：树内条目全部用父句柄相对打开并复核重解析点；但操作数本身的**祖先路径**
   仍按普通 Win32 路径解析——若提权/共享目录中普通用户可替换某个祖先目录为 junction，
   应在受信目录中运行或先修正父目录 ACL（完整句柄链加固见审查报告）。
+- 子目录相对打开/删链接不再申请 `FILE_OPEN_FOR_BACKUP_INTENT`；顶层 `CreateFileW` 仍必须
+  带 `FILE_FLAG_BACKUP_SEMANTICS` 才能打开目录。若进程令牌已启用 `SeBackupPrivilege`/
+  `SeRestorePrivilege`（备份类服务），Windows 的备份语义可能绕过显式 deny ACE；普通登录
+  令牌默认不具备该组合。
 
 ## 回收站模式（`--recycle`）
 
