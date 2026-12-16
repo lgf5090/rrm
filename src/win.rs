@@ -310,7 +310,8 @@ fn sh_change_notify() -> Option<SHChangeNotifyFn> {
 /// 只保留名字，完整路径在要删它的时候才拼出来：大文件夹里能省掉几万条路径的分配与拷贝。
 pub struct Child {
     /// UTF-16 名字（不含结尾 0）：删除时直接填进 `UNICODE_STRING`，不再来回转码分配。
-    pub name: Box<[u16]>,
+    /// `Arc` 让文件夹任务共享同名而不复制。
+    pub name: Arc<[u16]>,
     pub attrs: u32,
     pub size: u64,
     pub kind: Kind,
@@ -780,7 +781,7 @@ impl Dir {
         let mut out = Vec::new();
         self.for_each_entry(|kind, attrs, size, tag, units| {
             out.push(Child {
-                name: units.to_vec().into_boxed_slice(),
+                name: Arc::from(units),
                 attrs,
                 size,
                 kind,

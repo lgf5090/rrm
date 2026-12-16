@@ -196,3 +196,20 @@ fn multi_root_batch_errors_follow_operand_order() {
         out.stderr
     );
 }
+
+#[test]
+fn lazy_nodes_rebuild_deep_error_paths() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let sb = Sandbox::new("lazy-path-error");
+    sb.file("a/b/c/locked.txt", "x");
+    let locked = sb.path("a/b/c/locked.txt");
+    let hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+    let out = run_with_timeout(&["-rf", sb.path("a").to_string_lossy().as_ref()], 60);
+    drop(hold);
+    assert_eq!(out.status, 1, "{}", out.stderr);
+    assert!(out.stderr_has("a\\b\\c\\locked.txt"), "{}", out.stderr);
+}

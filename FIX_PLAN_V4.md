@@ -106,7 +106,11 @@
   - 验证：`--bin rrm` 54（移除旧回退单测）、`rm_basic` 28、`rm_engine` 8（含只读负载/共享删除/锁文件）passed；clippy 干净。
 - [x] **T4.2 SEC-2 顶层祖先 TOCTOU**：提权时最终路径比对或文档威胁模型。
   - 本轮选择文档化边界：README 安全护栏新增“祖先路径仍按普通 Win32 路径解析，提权/共享目录需限制父目录 ACL”的威胁模型说明；完整句柄链/提权最终路径比对未实现（保留为后续加固）。
-- [-] **T4.3 PF-7 Node 懒路径/槽位复用、PF-8 调速对照、PF-9 流式枚举、SEC-8 备份语义**：延后（不改）。理由：PF-7/PF-9 属结构性/极端目录优化，需专门深层/百万文件语料；PF-8 必须用 `RRM_PACE=fixed` 做多轮对照实验，当前主机高噪声无法定论；SEC-8 需启用备份特权的令牌实测后才改，本轮仅保留代码事实（`FILE_OPEN_FOR_BACKUP_INTENT` 仍在 `open_child_dir`/`remove_dir_link`，顶层 `BACKUP_SEMANTICS` 必须保留）。
+- [~] **T4.3 结构性/实验项（PF-7、PF-8、PF-9、SEC-8）**：
+  - [x] **PF-7 Node 懒路径 + 槽位复用**：`Node.path` 只根节点保存，子节点存 `parent + Arc<[u16]> name`，报错/`-v` 时沿父链重建路径；`Queue.free` 复用已完成节点槽位；`Child.name` 改 `Arc<[u16]>` 共享同名；新增深层锁定文件错误路径断言。
+  - [ ] **PF-8 调速对照**：待补。
+  - [ ] **PF-9 流式枚举**：待补。
+  - [ ] **SEC-8 备份语义**：待补。
 - [x] **T4.4 FN-4 后半：`mount_target_volume` 长路径/verbatim 查询**：
   - 改用 `FSCTL_GET_REPARSE_POINT` 读取挂载点重解析数据，解析 SubstituteName（`\??\Volume{...}\...` 或 `\??\X:\...`）得到目标卷 GUID 名；同时支持 verbatim/普通路径候选、悬空 junction；替换只认真正卷挂载点的 `GetVolumeNameForVolumeMountPointW`。
   - 目标卷无法解析时按跨卷处理（fail-closed：`--one-file-system` 下跳过并提示，不静默删除归属不明的 MOUNT_POINT）。
@@ -147,4 +151,5 @@
 | 2026-12-16 | T4.7 | `Dir::for_each_entry` 回调枚举不物化文件名字；`tree_size_with_threads` 并行工作队列 + limit/取消提前停止，`Batch::new` 透传 `-j`；ACL 测试 `RRM_TEST_ACL=1` 实测通过；`--bin rrm` 63 passed。 |
 | 2026-12-16 | T4.9 | TTY 无 `-f` 先并行遇只读项 handoff 顺序询问；`Mapped::verbatim_base` 免逐条 plain 分配；新增 3 个 TTY 模拟集成测试，`rm_interactive` 21 passed。 |
 | 2026-12-16 | T4.8 | `RRM_STATS=1` 原子计数/调速窗口；bench `--ab-exe` A/B 交替、`--stats`/`--only`、node_modules/deep/operands/门控 recycle 语料、Defender/电源/负载元数据；冒烟通过。 |
+| 2026-12-16 | PF-7 | Node 仅根保存路径、子节点按父链懒重建；节点完成回收槽位复用；Child.name 改 Arc 共享；深层错误路径重建测试通过。 |
 | 2026-12-16 | 最终 | 全量 `cargo test` **177 passed**（61+30+23+9+13+18+8+14+1）；`cargo fmt --check`、clippy、`cargo build --release --locked`、`python scripts/probe.py --check` 均通过；源代码零第三方依赖不变。 |

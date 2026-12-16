@@ -10,8 +10,10 @@
 //!   （只给一窗就下结论的话，单目录里一次噪声就会把线程数永久压回 1。）
 //!   CPU 成本涨过 2 倍时不再加——那是纯排队，加了也白加。
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::windows::ffi::OsStringExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -164,10 +166,10 @@ impl Progress {
 
 /// 一个正在被清空的文件夹。
 struct Node {
-    /// 只用于报错/显示；操作都走句柄与名字。
-    path: PathBuf,
+    /// 只有根节点保存显示路径；子节点按 `parent + name` 在报错/显示时重建。
+    path: Option<PathBuf>,
     /// 相对 `parent_dir` 的最后一段名字（遍历起点是 None）。
-    name: Option<Box<[u16]>>,
+    name: Option<Arc<[u16]>>,
     /// 父目录句柄：子节点入队时共享父目录，`empty` 打开自己后立刻释放。
     parent_dir: Option<Arc<win::Dir>>,
     /// 本目录已打开的句柄（`empty` 时填充，`done` 取走去删）。
@@ -182,7 +184,6 @@ struct Node {
 
 /// 一个已打开的父目录：同一目录的文件分片共用它（`Arc<Dir>`）。
 struct Folder {
-    path: PathBuf,
     dir: Arc<win::Dir>,
 }
 
@@ -195,12 +196,61 @@ enum Task {
 #[derive(Default)]
 struct Queue {
     nodes: Vec<Node>,
+    /// 已完成的节点槽位，供后续目录复用，避免 `nodes` 随总目录数无限增长。
+    free: Vec<usize>,
     folders: Vec<usize>,
     files: Vec<(usize, Arc<Folder>, Vec<Child>)>,
     active: usize,
     allowed: usize,
     failed: Vec<(PathBuf, io::Error)>,
     cancelled: bool,
+}
+
+impl Queue {
+    fn alloc(&mut self, node: Node) -> usize {
+        if let Some(at) = self.free.pop() {
+            self.nodes[at] = node;
+            at
+        } else {
+            let at = self.nodes.len();
+            self.nodes.push(node);
+            at
+        }
+    }
+
+    fn release(&mut self, node: usize) {
+        let n = &mut self.nodes[node];
+        n.path = None;
+        n.name = None;
+        n.parent_dir = None;
+        n.dir = None;
+        n.parent = None;
+        n.left = 0;
+        n.failed = false;
+        self.free.push(node);
+    }
+
+    /// 拼出节点显示用的完整 `\\?\` 路径（只沿父链重建，根节点保存基准）。
+    fn path_of(&self, mut node: usize) -> PathBuf {
+        let mut names: Vec<Arc<[u16]>> = Vec::new();
+        loop {
+            let n = &self.nodes[node];
+            if let Some(base) = &n.path {
+                let mut path = base.clone();
+                for name in names.iter().rev() {
+                    path.push(OsString::from_wide(name));
+                }
+                return path;
+            }
+            if let Some(name) = &n.name {
+                names.push(Arc::clone(name));
+            }
+            match n.parent {
+                Some(parent) => node = parent,
+                None => return PathBuf::new(),
+            }
+        }
+    }
 }
 
 /// 一次操作里跨文件夹保留的并发结论。
@@ -363,7 +413,7 @@ fn remove_trees_group(
             Ok(dir) => {
                 folders.push(nodes.len());
                 nodes.push(Node {
-                    path: top.clone(),
+                    path: Some(top.clone()),
                     name: None,
                     parent_dir: None,
                     dir: Some(Arc::new(dir)),
@@ -474,7 +524,7 @@ impl Walk<'_> {
             seen += match task {
                 Task::Folder(node) => self.empty(node),
                 Task::Files(node, folder, files) => {
-                    let failed = self.remove(&folder.dir, &folder.path, &files);
+                    let failed = self.remove(&folder.dir, node, &files);
                     drop(folder);
                     self.done(node, failed);
                     files.len()
@@ -543,19 +593,26 @@ impl Walk<'_> {
         self.queue.lock().unwrap().failed.push((path, error));
     }
 
+    /// 沿父链重建节点显示路径（只在报错/`-v` 时调用）。
+    fn node_path(&self, node: usize) -> PathBuf {
+        self.queue.lock().unwrap().path_of(node)
+    }
+
+    /// 拼出某子项的完整路径；base 缓存该目录的基准路径。
+    fn child_path(&self, node: usize, base: &mut Option<PathBuf>, child: &Child) -> PathBuf {
+        let base = base.get_or_insert_with(|| self.node_path(node));
+        base.join(child.os_name())
+    }
+
     /// 列出文件夹 `node`，删掉里面的文件（太多就分片），把子文件夹排进队列。
     fn empty(&self, node: usize) -> usize {
         if self.is_cancelled() || self.handoff.load(Ordering::Relaxed) {
             return 0;
         }
-        let (path, name, parent_dir, opened) = {
-            let mut queue = self.queue.lock().unwrap();
-            let n = &mut queue.nodes[node];
-            let path = n.path.clone();
-            let name = n.name.take();
-            let parent_dir = n.parent_dir.take();
-            let opened = n.dir.clone();
-            (path, name, parent_dir, opened)
+        let (name, parent_dir, opened) = {
+            let queue = self.queue.lock().unwrap();
+            let n = &queue.nodes[node];
+            (n.name.clone(), n.parent_dir.clone(), n.dir.clone())
         };
         let dir = match opened {
             Some(dir) => dir,
@@ -585,6 +642,7 @@ impl Walk<'_> {
                                 }
                                 Err(e) if e.kind() == io::ErrorKind::NotFound => false,
                                 Err(e) => {
+                                    let path = self.node_path(node);
                                     self.report(win::plain(&path), e);
                                     true
                                 }
@@ -596,6 +654,7 @@ impl Walk<'_> {
                         Err(e) => {
                             drop(dir);
                             drop(parent);
+                            let path = self.node_path(node);
                             self.report(win::plain(&path), e);
                             self.leave(node, true);
                             return 0;
@@ -608,6 +667,7 @@ impl Walk<'_> {
                     }
                     Err(e) => {
                         drop(parent);
+                        let path = self.node_path(node);
                         self.report(win::plain(&path), e);
                         self.leave(node, true);
                         return 0;
@@ -622,6 +682,7 @@ impl Walk<'_> {
             Err(e) => {
                 let gone = e.kind() == io::ErrorKind::NotFound;
                 if !gone {
+                    let path = self.node_path(node);
                     self.report(win::plain(&path), e);
                 }
                 self.leave(node, !gone);
@@ -641,14 +702,20 @@ impl Walk<'_> {
         }
         let mut failed = false;
         let mut logged_links = Vec::new();
+        let link_base = if links.is_empty() {
+            None
+        } else {
+            Some(self.node_path(node))
+        };
         for child in &links {
             if self.is_cancelled() || self.handoff.load(Ordering::Relaxed) {
                 break;
             }
+            let base = link_base.as_deref().unwrap_or_else(|| Path::new(""));
             // --one-file-system 只跳过挂到其他卷的目录挂载点；同卷 junction / 目录符号链接
             // 本来就不跨卷，照常只删链接本身。
             if self.one_file_system && child.reparse_tag == win::IO_REPARSE_TAG_MOUNT_POINT {
-                let full = path.join(child.os_name());
+                let full = base.join(child.os_name());
                 if win::is_other_volume_mount(&full, child.reparse_tag, self.root_volume.as_deref())
                 {
                     eprintln!(
@@ -670,13 +737,15 @@ impl Walk<'_> {
                 Ok(()) => {
                     self.progress.add(1, 0);
                     if self.verbose {
-                        logged_links.push((win::plain(&path.join(child.os_name())), false));
+                        let full = base.join(child.os_name());
+                        logged_links.push((win::plain(&full), false));
                     }
                     self.paced();
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    self.report(win::plain(&path.join(child.os_name())), e);
+                    let full = base.join(child.os_name());
+                    self.report(win::plain(&full), e);
                     failed = true;
                 }
             }
@@ -691,13 +760,12 @@ impl Walk<'_> {
         let mut shares = Vec::new();
         if files.len() < self.parallel_min {
             if !files.is_empty() {
-                failed |= self.remove(&dir, &path, &files);
+                failed |= self.remove(&dir, node, &files);
             }
         } else {
             // 分片大小随线程上限自适应：线程越多，每片越小；控制在 16..=256。
             let per = (files.len() / (self.most * 8).max(1)).clamp(16, 256);
             let folder = Arc::new(Folder {
-                path: path.clone(),
                 dir: Arc::clone(&dir),
             });
             let mut iter = files.into_iter();
@@ -716,9 +784,8 @@ impl Walk<'_> {
         // 先记上“还有一次待完成”，免得别人在 done 之前就把这个文件夹删了。
         queue.nodes[node].left = added + 1;
         for child in folders.into_iter().rev() {
-            let at = queue.nodes.len();
-            queue.nodes.push(Node {
-                path: path.join(child.os_name()),
+            let at = queue.alloc(Node {
+                path: None,
                 name: Some(child.name),
                 // 子目录只带父句柄，自己的句柄等到 empty 时再打开（控制句柄数）。
                 parent_dir: Some(Arc::clone(&dir)),
@@ -749,11 +816,12 @@ impl Walk<'_> {
     }
 
     /// 删掉 `files` 里的普通文件（都按“父句柄 + 名字”删，失败按规则回退完整路径）。
-    fn remove(&self, dir: &win::Dir, dir_path: &Path, files: &[Child]) -> bool {
+    fn remove(&self, dir: &win::Dir, node: usize, files: &[Child]) -> bool {
         let mut failed = false;
         let mut removed = 0u64;
         let mut bytes = 0u64;
         let mut logged = Vec::new();
+        let mut base_path: Option<PathBuf> = None;
         for child in files {
             if self.is_cancelled() {
                 break;
@@ -779,14 +847,15 @@ impl Walk<'_> {
                         bytes += child.size;
                     }
                     if self.verbose {
-                        logged.push((win::plain(&dir_path.join(child.os_name())), false));
+                        let full = self.child_path(node, &mut base_path, child);
+                        logged.push((win::plain(&full), false));
                     }
                     self.paced();
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    // 路径只在真要报错时才拼：成功路径上一个 PathBuf 都不用分配。
-                    self.report(win::plain(&dir_path.join(child.os_name())), e);
+                    let full = self.child_path(node, &mut base_path, child);
+                    self.report(win::plain(&full), e);
                     failed = true;
                 }
             }
@@ -819,12 +888,8 @@ impl Walk<'_> {
                 }
                 failed = at.failed;
             }
-            let n = &mut queue.nodes[node];
-            let path = std::mem::take(&mut n.path);
-            let parent = n.parent;
-            let dir = n.dir.take();
-            n.name = None;
-            n.parent_dir = None;
+            let parent = queue.nodes[node].parent;
+            let dir = queue.nodes[node].dir.take();
             drop(queue);
             match dir {
                 Some(dir) => match Arc::try_unwrap(dir) {
@@ -832,6 +897,7 @@ impl Walk<'_> {
                         Ok(()) => {
                             self.progress.add(1, 0);
                             if self.verbose {
+                                let path = self.node_path(node);
                                 self.log.lock().unwrap().push((win::plain(&path), true));
                             }
                             self.paced();
@@ -840,6 +906,7 @@ impl Walk<'_> {
                         Err(e) => {
                             // 里面已经有报告过的失败，文件夹本身不再报一次。
                             if !failed {
+                                let path = self.node_path(node);
                                 self.report(win::plain(&path), e);
                                 failed = true;
                             }
@@ -849,6 +916,7 @@ impl Walk<'_> {
                         // 正常情况下所有引用在 done 之前都已释放；异常时绝不回退完整路径删除。
                         drop(shared);
                         if !failed {
+                            let path = self.node_path(node);
                             self.report(
                                 win::plain(&path),
                                 io::Error::other("directory handle was still shared"),
@@ -859,6 +927,7 @@ impl Walk<'_> {
                 },
                 None => {
                     if !failed {
+                        let path = self.node_path(node);
                         self.report(
                             win::plain(&path),
                             io::Error::other("directory handle was not retained"),
@@ -866,6 +935,10 @@ impl Walk<'_> {
                         failed = true;
                     }
                 }
+            }
+            {
+                let mut queue = self.queue.lock().unwrap();
+                queue.release(node);
             }
             let Some(parent) = parent else { return };
             node = parent;
@@ -884,11 +957,9 @@ impl Walk<'_> {
     fn leave(&self, node: usize, failed: bool) {
         let parent = {
             let mut queue = self.queue.lock().unwrap();
-            let n = &mut queue.nodes[node];
-            n.name = None;
-            n.parent_dir = None;
-            n.dir = None;
-            n.parent
+            let parent = queue.nodes[node].parent;
+            queue.release(node);
+            parent
         };
         if let Some(parent) = parent {
             self.done(parent, failed);
